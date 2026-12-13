@@ -32,6 +32,7 @@ function fixture(update = {}) {
       if (state.networkError) return response('', 1, 'TLS handshake timeout');
       return response(state.publicMismatch ? '{}\n' : raw);
     }
+    if (state.lookupError && !state.calls.some(c => c.args[0] === 'copy')) return response('', 1, state.lookupError);
     return response(state.destinationMismatch ? '{}\n' : raw);
   };
   const invoke = extra => mirrorTelegramImage({...options, ...extra}, {run, record:value=>state.reports.push(value)});
@@ -119,4 +120,19 @@ test('login errors redact the token and clean up the credential file', async () 
   await assert.rejects(f.invoke(), error=>!error.message.includes(options.token) && error.message.includes('[REDACTED]'));
   assert.equal(existsSync(f.state.authFile), false);
   assert.ok(!f.state.calls.some(c=>c.args[0]==='copy'));
+});
+
+test('scheduled refresh only copies missing tags and rechecks anonymous access', async () => {
+  const cached = fixture();
+  const result = await cached.invoke({scheduled:true});
+  assert.equal(result.reused,true);
+  assert.equal(result.anonymous_pull_verified,true);
+  assert.equal(cached.state.calls.some(c=>c.args[0]==='copy'),false);
+  const missing = fixture({lookupError:'manifest unknown'});
+  assert.equal((await missing.invoke({scheduled:true})).copied,true);
+  for (const fault of [{lookupError:'network down'}, {destinationMismatch:true}]) {
+    const bad=fixture(fault);
+    await assert.rejects(bad.invoke({scheduled:true}),/GHCR manifest/);
+    assert.equal(bad.state.calls.some(c=>c.args[0]==='copy'),false);
+  }
 });

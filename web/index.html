@@ -635,6 +635,28 @@
             aria-labelledby="tab-updates"
             hidden
           >
+            <h3>Telegram Bridge</h3>
+            <div class="version-summary">
+              <div>
+                <span class="muted">当前桥版本</span>
+                <strong id="bridge-version">—</strong>
+              </div>
+              <div class="version-picker">
+                <div class="maintenance-toolbar">
+                  <label for="bridge-release">目标版本</label>
+                  <select id="bridge-release" disabled>
+                    <option value="">等待检查</option>
+                  </select>
+                  <button id="bridge-upgrade" class="button-primary" disabled>升级 Bridge</button>
+                  <button id="bridge-refresh" class="button-quiet">检查桥版本</button>
+                  <a id="bridge-notes" class="text-link" target="_blank"
+                     rel="noopener noreferrer" hidden>发布说明</a>
+                </div>
+                <p id="bridge-guide" class="muted" role="status"></p>
+                <button id="bridge-tasks" class="text-button" hidden>查看升级任务</button>
+              </div>
+            </div>
+            <h3 class="runtime-heading">Matrix Admin 运行程序</h3>
             <div class="version-summary">
               <div>
                 <span class="muted">当前运行版本</span>

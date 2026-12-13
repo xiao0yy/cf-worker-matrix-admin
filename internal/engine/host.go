@@ -256,6 +256,7 @@ type Status struct {
 	Epoch      uint64                   `json:"bound_epoch"`
 	Blocked    bool                     `json:"blocked"`
 	Serving    bool                     `json:"serving"`
+	Action     string                   `json:"action,omitempty"`
 	Control    *control.State           `json:"control"`
 	Final      *control.FinalOperation  `json:"final_backup"`
 	Handover   *control.TargetOperation `json:"handover"`

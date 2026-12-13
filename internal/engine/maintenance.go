@@ -311,7 +311,12 @@ func (e *Engine) Health(ctx context.Context) (any, error) {
 			continue
 		}
 		c, er := e.inspect(ctx, name)
-		checks[name] = map[string]any{"container_running": er == nil && c.State.Running, "error": errorText(er)}
+		check := map[string]any{"container_running": er == nil && c.State.Running && !c.State.Restarting, "error": errorText(er)}
+		if name == "telegram-bridge" && er == nil && validImage(Image{c.Config.Image, c.Image}) {
+			check["image_id"] = c.Image
+			_, check["image_digest"], _ = strings.Cut(c.Config.Image, "@")
+		}
+		checks[name] = check
 	}
 	// Container/HTTP health cannot establish Telegram delivery. Only an explicit
 	// two-way observation is shown, bound to the current generation and epoch.

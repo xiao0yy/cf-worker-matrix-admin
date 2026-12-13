@@ -18,6 +18,7 @@ export const taskActions = new Set([
   "backup-now",
   "restore-drill",
   "upgrade-runtime",
+  "upgrade-bridge",
   "refresh-config",
   "storage-plan",
   "storage-apply",
@@ -62,6 +63,11 @@ export function validateParameters(c) {
       allowed = ["full"];
       if (p.full !== undefined && typeof p.full !== "boolean")
         fail("full 参数无效");
+      break;
+    case "upgrade-bridge":
+      allowed = ["version", "image_digest", "current_image_id"];
+      if (!bridgeVersion(p.version) || !imageDigest(p.image_digest) || !imageDigest(p.current_image_id))
+        fail("请选择固定的桥版本，并核对当前镜像");
       break;
     case "upgrade-runtime":
       allowed = ["version", "manifest_sha256"];
@@ -139,6 +145,19 @@ export function validateManagementTarget(c, state, instance) {
     !instance.agent?.actions?.includes(c.action)
   )
     fail("此实例尚未支持该操作，请先升级实例运行程序", 409);
+  if (c.action === "upgrade-bridge") {
+    const health = instance.agent.health, bridge = health?.checks?.["telegram-bridge"];
+    const age = Date.now() - Date.parse(health?.checked_at);
+    if (state.phase !== "ONLINE" || state.operation || state.owner !== c.target ||
+        instance.report.bound_epoch !== state.epoch || instance.report.serving !== true ||
+        instance.report.blocked !== false || instance.agent.update || instance.agent.active_tasks?.length)
+      fail("只能升级正在服务且没有其他任务的当前归属实例", 409);
+    if (!Number.isFinite(age) || age < -30000 || age > 90000 || health.instance_id !== c.target ||
+        health.epoch !== state.epoch || !bridge?.container_running ||
+        bridge.image_id !== c.parameters.current_image_id || !imageDigest(bridge.image_digest) ||
+        bridge.image_digest === c.parameters.image_digest)
+      fail("桥镜像已变化、已是目标版本或检查结果过期，请刷新", 409);
+  }
   if (c.action === "force-takeover") {
     if (state.owner === c.target)
       fail("不能用旧备份覆盖当前归属实例，请选择另一台备用实例", 409);
@@ -306,12 +325,14 @@ async function digest(text) {
     .map((v) => v.toString(16).padStart(2, "0"))
     .join("");
 }
-async function fetchText(url, max = 128 * 1024) {
+async function fetchText(url, max = 128 * 1024, registryHeaders) {
   const r = await fetch(url, {
     headers: {
       Accept: "application/vnd.github+json",
       "User-Agent": "matrix-admin",
+      ...registryHeaders,
     },
+    redirect: registryHeaders ? "error" : "follow",
     signal: AbortSignal.timeout(10000),
   });
   if (!r.ok) fail("版本目录暂不可用（GitHub " + r.status + "）", 502);
@@ -405,4 +426,51 @@ export async function releases(env, helpers) {
     httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
   });
   return value;
+}
+
+const bridgeVersion = (v) => typeof v === "string" &&
+  /^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(v);
+const imageDigest = (v) => typeof v === "string" && /^sha256:[a-f0-9]{64}$/.test(v);
+const mirror = "xiao0yy/matrix-telegram";
+
+// Query the public mirror directly. Neither a registry URL nor credentials
+// come from the browser. Never redirect the short-lived registry token.
+export async function bridgeReleases() {
+  let tags;
+  try {
+    const {token} = JSON.parse(await fetchText(
+      "https://ghcr.io/token?service=ghcr.io&scope=repository:" + mirror + ":pull",
+      16384, {Accept: "application/json"},
+    ));
+    if (!token || typeof token !== "string") throw new Error();
+    const catalog = JSON.parse(await fetchText(
+      "https://ghcr.io/v2/" + mirror + "/tags/list?n=1000", 256 * 1024,
+      {Accept:"application/json", Authorization:"Bearer " + token},
+    ));
+    if (catalog.name !== mirror || !Array.isArray(catalog.tags)) throw new Error();
+    tags = catalog.tags;
+  } catch {
+    fail("暂时无法读取 GHCR 的公开桥镜像，请稍后重试。", 502);
+  }
+  const versions = new Map();
+  for (const tag of tags) {
+    if (typeof tag !== "string") continue;
+    const [v, sha, extra] = tag.split("-sha256-");
+    if (!bridgeVersion(v) || !hash(sha) || extra !== undefined) continue;
+    // Never guess which digest to use after the same version was republished.
+    versions.set(v, versions.has(v) ? null : "sha256:" + sha);
+  }
+  const releases = [...versions].filter(([,sha]) => sha)
+    .map(([version,image_digest]) => ({version,image_digest}))
+    .sort((a,b) => b.version.localeCompare(a.version, "en", {numeric:true}));
+  return {releases};
+}
+export async function verifyBridgeRelease(c, instance) {
+  const {releases} = await bridgeReleases();
+  const current = instance.agent.health.checks["telegram-bridge"].image_digest;
+  const installed = releases.findIndex(r => r.image_digest === current);
+  const selected = releases.findIndex(r => r.version === c.parameters.version &&
+    r.image_digest === c.parameters.image_digest);
+  if (selected < 0 || (installed >= 0 && selected >= installed))
+    fail("请选择镜像目录中比当前版本更新的桥版本", 409);
 }

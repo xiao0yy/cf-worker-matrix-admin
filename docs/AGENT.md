@@ -138,6 +138,11 @@ standby 和 RETIRED 旧机升级后保持停用，等待用户发起新的交接
 时不会自动重放；先查看记录再重试同一任务。取消只终止后续步骤，不撤销已写入的
 owner、已停用服务或已删除数据。安装运行程序的关键阶段不可中途取消。
 
+`upgrade-bridge` 由管理端发起，仅在线归属实例可执行。控制状态为 `MAINTENANCE`
+且 `operation.mode` 为 `bridge-upgrade` 时，请保留 `state/bridge/<任务 ID>.json`，
+排查后从任务记录重试同一任务。不要用存储维护恢复、手动启动容器或直接降级镜像。
+上线后检查新恢复点及 Telegram 与 Matrix 的双向投递。
+
 详细 UI 操作、失败恢复与安全边界见同仓库 docs/operations.md。故障时 Agent 可
 从此固定 Release 的公开源码页读取文档，**无需克隆仓库或执行源码脚本**。
 

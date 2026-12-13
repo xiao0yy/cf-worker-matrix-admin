@@ -1,6 +1,8 @@
 name: Mirror Telegram image
 
 on:
+  schedule:
+    - cron: '21 3 * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -35,12 +37,20 @@ jobs:
           package-manager-cache: false
       - name: Test image mirroring safeguards
         run: node --test tests/mirror-telegram.test.js
+      - name: Resolve the latest stable official release for scheduled runs
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(gh api repos/mautrix/telegram/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')"
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "TELEGRAM_SCHEDULED_VERSION=$version" >> "$GITHUB_ENV"
       - name: Install registry copy tool
         run: sudo apt-get update && sudo apt-get install -y skopeo
       - name: Copy and verify the official image
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          TELEGRAM_VERSION: ${{ inputs.version }}
+          TELEGRAM_VERSION: ${{ inputs.version || env.TELEGRAM_SCHEDULED_VERSION }}
           EXPECTED_DIGEST: ${{ inputs.expected_digest }}
           MIRROR_OUTPUT_DIR: ${{ runner.temp }}/telegram-mirror
         run: node scripts/mirror-telegram.mjs

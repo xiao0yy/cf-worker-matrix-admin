@@ -2,9 +2,11 @@
 
 当 VPS 不能从 `dock.mau.dev` 拉取镜像时，可以让 GitHub Actions 复制官方镜像到本项目账号的 GHCR。源地址固定为 `dock.mau.dev/mautrix/telegram`；目标为 `ghcr.io/<仓库所有者>/matrix-telegram`。不构建桥程序、不修改官方镜像，也不读取 VPS 的镜像、配置或登录数据。
 
-这项操作与 Matrix Admin 工具发版独立。普通 push、PR、发布 Release 都不会自动触发镜像同步。
+默认分支的工作流每天 03:21 UTC（北京时间 11:21）查询 `mautrix/telegram` 最新稳定 Release，将对应的官方镜像同步到 GHCR。已有相同摘要时跳过上传，仍验证匿名访问。普通 push、PR 和发布 Matrix Admin Release 都不会触发镜像同步。
 
-## 首次运行
+同步只更新可选版本。安装需要管理员在[版本与配置](operations.md#升级-telegram-bridge)中确认。Worker 和实例使用固定公开仓库 `ghcr.io/xiao0yy/matrix-telegram`，只接受 `v主版本.次版本.修订号-sha256-完整摘要` 标签。目录忽略预发布版和同版本对应多个摘要的标签，已识别当前版本时只列出更新版本。
+
+## 手动同步指定版本
 
 1. 将代码 push 到 Gitea，等待镜像同步到 GitHub 的默认分支。
 2. GitHub → Actions → **Mirror Telegram image** → **Run workflow**。
@@ -27,6 +29,8 @@ GitHub 执行机器能否访问源站需要实际运行确认。若源站认证�
 
 ## 接入生产
 
-此工作流不会升级 VPS。若当前桥使用自制镜像，官方镜像的启动入口、运行用户、权限和二进制构建方式可能不同。必须先拉取固定 digest、使用隔离副本验证数据库和媒体转换，再通过既有控制器受控切换。不能只改恢复点里的 image ID 声称已经兼容。
+管理端支持 Linux amd64、单个 `telegram` 服务、`telegram-bridge` 容器、`restart: "no"` 和 `./data:/data` 绑定。Compose 需直接且唯一地引用当前镜像的完整摘要。任务会对比 Compose 解析结果，只允许镜像引用变化。
+
+自制镜像可能有不同的入口、用户和权限。隔离试运行只验证数据库和启动日志。切换到官方镜像前，请另外核对媒体转换、导入工具和自定义配置的兼容性。
 
 参考：[官方 Docker 部署](https://docs.mau.fi/bridges/general/docker-setup.html?bridge=telegram)、[GHCR 发布与权限](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)、[Skopeo copy](https://github.com/containers/skopeo/blob/main/docs/skopeo-copy.1.md)。

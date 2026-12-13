@@ -381,3 +381,84 @@ test('controller-only registration is removable and renewed reports are never re
   assert.equal((await remove({version})).status,409);
   assert.match((await review()).blocked,/90 秒/);
 });
+
+const imageHash = x => 'sha256:'+x.repeat(64);
+const bridgeRelease = {version:'v0.2611.0',image_digest:imageHash('b')};
+function mockRegistry(t) {
+  const previous = globalThis.fetch, calls=[];
+  t.after(()=>{globalThis.fetch=previous;});
+  globalThis.fetch=async (url,opts)=>{
+    if (!String(url).startsWith('https://ghcr.io/')) return previous(url,opts);
+    calls.push(url);
+    assert.equal(opts.redirect,'error');
+    if (url==='https://ghcr.io/token?service=ghcr.io&scope=repository:xiao0yy/matrix-telegram:pull')
+      return Response.json({token:'registry-token'});
+    assert.equal(url,'https://ghcr.io/v2/xiao0yy/matrix-telegram/tags/list?n=1000');
+    assert.equal(opts.headers.Authorization,'Bearer registry-token');
+    return Response.json({name:'xiao0yy/matrix-telegram',tags:[
+      'latest','v0.9.0-sha256-'+'c'.repeat(64),'v0.2610.0-sha256-'+'a'.repeat(64),
+      'v0.2611.0-sha256-'+'b'.repeat(64),'v0.2612.0-rc1-sha256-'+'d'.repeat(64),
+      'v0.2612.0-sha256-'+'d'.repeat(64),'v0.2612.0-sha256-'+'e'.repeat(64),
+    ]});
+  };
+  return calls;
+}
+async function bridgeFixture(change={}) {
+  const f=await managedFixture('upgrade-bridge',{...bridgeRelease,current_image_id:imageHash('1'),...change});
+  f.command.expected.owner=f.control.owner='B';
+  f.command.bound_epoch=1;
+  const agent=await f.CONTROL.value(root+'agents/B.json');
+  delete agent.preflight;
+  agent.health={instance_id:'B',epoch:1,checked_at:new Date().toISOString(),
+    checks:{'telegram-bridge':{container_running:true,image_digest:imageHash('a'),image_id:imageHash('1')}}};
+  const report=await f.CONTROL.value(root+'instances/B.json');
+  Object.assign(report,{serving:true,blocked:false,bound_epoch:1});
+  await f.CONTROL.set(root+'control.json',f.control);
+  await f.CONTROL.set(root+'instances/B.json',report);
+  await f.CONTROL.set(root+'agents/B.json',agent);
+  f.CONTROL.writes=[];
+  return f;
+}
+test('bridge catalog requires Access and lists only unambiguous fixed public digests',async t=>{
+  const {env}=await fixture(), calls=mockRegistry(t);
+  const path='/api/bridge-releases';
+  assert.equal((await worker.fetch(new Request('https://admin.example'+path),env)).status,401);
+  assert.deepEqual(calls,[]);
+  const r=await worker.fetch(request(env,path),env);
+  assert.deepEqual(await r.json(),{releases:[bridgeRelease,{version:'v0.2610.0',image_digest:imageHash('a')},{version:'v0.9.0',image_digest:imageHash('c')}]});
+  assert.equal(calls.length,2);
+  globalThis.fetch=async()=>{throw Error('private failure');};
+  const failed=await worker.fetch(request(env,path),env);
+  assert.equal(failed.status,502);
+  assert.doesNotMatch(await failed.text(),/private failure|registry-token/);
+});
+test('bridge upgrade rechecks a live owner and exact newer release, only queues one job', async t=>{
+  const calls=mockRegistry(t);
+  for(const change of [{version:'latest'},{version:'v0.2611.0;echo'},{repo:'other'},{current_image_id:imageHash('4')},{image_digest:imageHash('a')}]){
+    const f=await bridgeFixture(change);
+    await assert.rejects(()=>submit(f.env,f.command));
+    assert.equal(f.CONTROL.writes.length,0);
+  }
+  const standby=await managedFixture('upgrade-bridge',{...bridgeRelease,current_image_id:imageHash('1')});
+  await assert.rejects(()=>submit(standby.env,standby.command));
+  for (const change of [{active_tasks:[{action:'backup-now'}]},{health:{checked_at:'2020-01-01'}}]){
+    const f=await bridgeFixture(),key=root+'agents/B.json';
+    await f.CONTROL.set(key,{...await f.CONTROL.value(key),...change});
+    f.CONTROL.writes=[];
+    await assert.rejects(()=>submit(f.env,f.command));
+    assert.deepEqual(f.CONTROL.writes,[]);
+  }
+  assert.equal(calls.length,0);
+  for(const change of [{image_digest:imageHash('e')},{version:'v0.9.0',image_digest:imageHash('c')}]){
+    const f=await bridgeFixture(change);
+    await assert.rejects(()=>submit(f.env,f.command),/镜像目录/);
+    assert.deepEqual(f.CONTROL.writes,[]);
+  }
+  const f=await bridgeFixture();
+  assert.equal((await submit(f.env,f.command)).submitted,true);
+  const queries=calls.length;
+  await submit(f.env,f.command);
+  assert.equal(calls.length,queries);
+  assert.equal(f.CONTROL.writes.length,2);
+  assert(f.CONTROL.writes.every(k=>k.startsWith(root+'commands/B/')));
+});
