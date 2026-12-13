@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,20 @@ import (
 
 	"github.com/xiao0yy/cf-worker-matrix-admin/internal/local"
 )
+
+func TestCommandOutputLimits(t *testing.T) {
+	b := &bounded{limit: 4}
+	_, err := io.Copy(b, io.LimitReader(strings.NewReader("four"), 4))
+	must(t, err)
+	_, err = io.Copy(b, io.LimitReader(strings.NewReader("!"), 1))
+	if !errors.Is(err, errOutputLimit) || string(b.Bytes()) != "four" {
+		t.Fatal("copy bypassed output limit", err)
+	}
+	_, err = (ExecRunner{}).Run(context.Background(), Command{Name: "sh", Args: []string{"-c", "head -c 4194305 /dev/zero >&2"}})
+	if !errors.Is(err, errOutputLimit) {
+		t.Fatal("expected stderr limit error", err)
+	}
+}
 
 func TestCancellationDoesNotEraseRootFailure(t *testing.T) {
 	e := testEngine(t)

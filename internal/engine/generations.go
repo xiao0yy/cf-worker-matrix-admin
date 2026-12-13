@@ -104,6 +104,13 @@ func (e *Engine) lockGenerationProducers() (func(), error) {
 			return nil, er
 		}
 		locks = append(locks, lock)
+		// A restic child can outlive the process holding operation.lock.
+		lease, er := lockBackupScratch(g.Root)
+		if er != nil {
+			unlock()
+			return nil, er
+		}
+		locks = append(locks, func() { _ = lease.Close() })
 	}
 	return unlock, nil
 }

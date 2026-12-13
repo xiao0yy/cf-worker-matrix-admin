@@ -16,6 +16,9 @@ import (
 	"time"
 )
 
+// Keep task listings small even near the 100,000-point inventory limit.
+const inlineSnapshotLimit = 1000
+
 type StoragePlan struct {
 	Schema     int      `json:"schema"`
 	ID         string   `json:"id"`
@@ -127,7 +130,17 @@ func (e *Engine) RetentionPlan(ctx context.Context, r management.Request) (any, 
 	if err = local.Atomic(filepath.Join(e.Host.Root, "agent/plans", r.ID+".json"), raw, 0600); err != nil {
 		return nil, err
 	}
-	return map[string]any{"plan": plan, "plan_sha256": local.Digest(raw), "requires_fenced_owner": true, "media_deleted": false}, nil
+	digest := local.Digest(raw)
+	var report any = plan
+	if len(plan.Delete)+len(plan.Keep) > inlineSnapshotLimit {
+		// Publish the exact review copy before advertising it. Apply always
+		// uses the local private file and rechecks its hash and protections.
+		if err = immutable(ctx, e.Store, "cluster/"+e.Cluster+"/storage-plans/"+digest+".json", raw); err != nil {
+			return nil, err
+		}
+		report = map[string]any{"id": plan.ID, "at": plan.At, "delete_count": len(plan.Delete), "keep_count": len(plan.Keep)}
+	}
+	return map[string]any{"plan": report, "plan_sha256": digest, "requires_fenced_owner": true, "media_deleted": false}, nil
 }
 func (e *Engine) RetentionApply(ctx context.Context, r management.Request) (any, error) {
 	unlock, err := local.Lock(filepath.Join(e.Host.Root, "agent/operation.lock"))
@@ -210,7 +223,11 @@ func (e *Engine) RetentionApply(ctx context.Context, r management.Request) (any,
 	if err = e.action(ctx, "maintenance-end", r.ID, r.Target, r.Expected.Epoch); err != nil {
 		return nil, err
 	}
-	return map[string]any{"removed_snapshots": p.Delete, "repository_checked": true, "remains_fenced": true}, nil
+	result := map[string]any{"removed_count": len(p.Delete), "plan_id": p.ID, "plan_sha256": r.Parameters.PlanHash, "repository_checked": true, "remains_fenced": true}
+	if len(p.Delete) <= inlineSnapshotLimit {
+		result["removed_snapshots"] = p.Delete
+	}
+	return result, nil
 }
 func (e *Engine) maintenanceOwned(ctx context.Context, r management.Request) error {
 	s, err := e.status(ctx)

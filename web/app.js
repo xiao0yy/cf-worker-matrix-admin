@@ -362,7 +362,7 @@ function renderOverview() {
   text("backup-age", backup ? ago(backup.data_time) : "暂无备份记录");
   text(
     "backup-time",
-    backup ? "数据截至 " + time(backup.data_time) : "等待实例上报已完成的备份",
+    backup ? (backup.resumed ? "续传上次采集的备份 · 数据截至 " : "数据截至 ") + time(backup.data_time) : "等待实例上报已完成的备份",
   );
   text("backup-verification", backupVerification(backup));
   document.querySelector(".backup-summary").dataset.verified = String(
@@ -1598,6 +1598,8 @@ function openBackup() {
     detailList([
       ["来源实例", instanceName(source)],
       ["数据时间", time(b.data_time)],
+      ["配置打包", statsTime(b.configuration_packed_at)],
+      ...(b.resumed ? [["续传说明", "沿用上次打包的配置，未重新读取 Telegram 的 docker-compose.yml。"]] : []),
       ["备份开始", statsTime(stats?.started_at)],
       ["备份完成", statsTime(stats?.finished_at)],
       ["文件数量", backupFiles(stats)],

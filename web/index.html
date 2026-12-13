@@ -1017,6 +1017,15 @@
       </div>
       <div id="backup-detail"></div>
     </dialog>
+    <dialog class="drawer" id="storage-review" aria-labelledby="storage-review-title">
+      <div class="dialog-heading">
+        <h2 id="storage-review-title">核对备份回收计划</h2>
+        <button class="button-quiet" data-close="storage-review" aria-label="关闭回收计划">×</button>
+      </div>
+      <p id="storage-review-status" role="status"></p>
+      <div id="storage-review-list" class="task-detail"></div>
+      <div id="storage-review-actions" class="dialog-actions"></div>
+    </dialog>
     <dialog
       id="takeover-dialog"
       aria-labelledby="takeover-title"
@@ -1044,6 +1053,10 @@
         <label
           >使用哪个恢复点<select id="takeover-point" required></select
         ></label>
+        <button id="takeover-more" class="button-quiet" type="button" hidden>
+          加载更早的恢复点
+        </button>
+        <p id="takeover-page-error" class="target-error" role="alert"></p>
         <p id="takeover-point-note" class="form-message"></p>
         <fieldset>
           <legend>确认旧写入节点的隔离情况</legend>

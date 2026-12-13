@@ -155,10 +155,82 @@ export function validateManagementTarget(c, state, instance) {
         fail("必须确认全部可能写入的旧实例已关闭或完全隔离", 409);
   }
 }
+// Old agents embedded up to 100,000 IDs in a task. Keep this exception
+// local to retention reports, and never put those arrays in a catalog page.
+const planLimit = 8 * 1024 * 1024;
+async function readTask(bucket, key) {
+  const obj = await bucket.get(key);
+  if (!obj) return null;
+  if (obj.size > planLimit) fail("任务对象过大", 502);
+  let task;
+  try {
+    task = JSON.parse(await obj.text());
+  } catch {
+    fail("任务对象 JSON 无效", 502);
+  }
+  if (obj.size > 1024 * 1024 &&
+      !["storage-plan", "storage-apply"].includes(task?.request?.action))
+    fail("任务对象过大", 502);
+  return task;
+}
+function taskSummary(task) {
+  const r = task.result, p = r?.plan;
+  if (task.request.action === "storage-plan" && Array.isArray(p?.delete_snapshots) &&
+      Array.isArray(p.keep_snapshots) && p.delete_snapshots.length + p.keep_snapshots.length > 1000) {
+    r.plan = { id: p.id, at: p.at, delete_count: p.delete_snapshots.length, keep_count: p.keep_snapshots.length };
+  }
+  if (task.request.action === "storage-apply" && r?.removed_snapshots?.length > 1000) {
+    r.removed_count = r.removed_snapshots.length;
+    delete r.removed_snapshots;
+  }
+  return task;
+}
+export async function storagePlan(env, base, params) {
+  const target = params.get("target"), taskID = params.get("id"), sha = params.get("sha256");
+  if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99}$/.test(target || "") ||
+      target.includes("..") || !id(taskID) || !hash(sha))
+    fail("回收计划参数无效");
+  const task = await readTask(env.CONTROL, base + "tasks/" + target + "/" + taskID + ".json");
+  if (task?.schema !== 1 || task.state !== "SUCCEEDED" ||
+      task.request?.action !== "storage-plan" || task.request.cluster_id !== env.CLUSTER_ID ||
+      task.request.target !== target || task.request.id !== taskID ||
+      task.result?.plan_sha256 !== sha || task.result.plan?.id !== taskID)
+    fail("回收计划已变化或不存在，请刷新", 409);
+
+  const summary = task.result.plan;
+  let plan;
+  if (Array.isArray(summary.delete_snapshots)) {
+    // Legacy task JSON may have been re-encoded with sorted keys by mailbox.
+    // Rebuild the original Go StoragePlan field order for the reviewed digest.
+    const { schema, id, instance_id, cluster_id, epoch, at, repository_id, delete_snapshots, keep_snapshots } = summary;
+    plan = { schema, id, instance_id, cluster_id, epoch, at, repository_id, delete_snapshots, keep_snapshots };
+    if (await digest(JSON.stringify(plan, null, 2) + "\n") !== sha)
+      fail("旧版回收计划哈希不匹配", 502);
+  } else {
+    const obj = await env.CONTROL.get(base + "storage-plans/" + sha + ".json");
+    if (!obj || obj.size > planLimit) fail("回收计划缺失或过大", 502);
+    const raw = await obj.text();
+    if (await digest(raw) !== sha) fail("回收计划哈希不匹配", 502);
+    try {
+      plan = JSON.parse(raw);
+    } catch {
+      fail("回收计划 JSON 无效", 502);
+    }
+    if (plan?.delete_snapshots?.length !== summary.delete_count ||
+        plan?.keep_snapshots?.length !== summary.keep_count)
+      fail("回收计划数量不匹配", 502);
+  }
+  if (plan?.schema !== 1 || plan.id !== taskID || plan.cluster_id !== env.CLUSTER_ID ||
+      plan.instance_id !== target || !Array.isArray(plan.delete_snapshots) ||
+      !Array.isArray(plan.keep_snapshots) || !plan.delete_snapshots.every(hash) ||
+      !plan.keep_snapshots.every(hash))
+    fail("回收计划身份或内容不匹配", 502);
+  return { id: taskID, plan_sha256: sha, delete_snapshots: plan.delete_snapshots, keep_snapshots: plan.keep_snapshots };
+}
 export async function catalog(env, helpers, offset = 0) {
   if (!Number.isInteger(offset) || offset < 0 || offset > 100000)
     fail("分页参数无效");
-  const { prefix, jsonObject, allObjects } = helpers,
+  const { prefix, allObjects } = helpers,
     base = prefix(env);
   const keys = await allObjects(env.CONTROL, base + "recovery/v2/points/");
   const retiredKeys = await allObjects(
@@ -211,12 +283,9 @@ export async function catalog(env, helpers, offset = 0) {
   taskKeys.sort((a, b) => new Date(b.uploaded) - new Date(a.uploaded));
   const tasks = [];
   for (const entry of taskKeys.slice(offset, offset + 100)) {
-    const obj = await jsonObject(env.CONTROL, entry.key);
-    if (
-      obj?.value?.schema === 1 &&
-      obj.value.request?.cluster_id === env.CLUSTER_ID
-    )
-      tasks.push(obj.value);
+    const task = await readTask(env.CONTROL, entry.key);
+    if (task?.schema === 1 && task.request?.cluster_id === env.CLUSTER_ID)
+      tasks.push(taskSummary(task));
   }
   tasks.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
   return {

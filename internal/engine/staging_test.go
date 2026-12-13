@@ -102,7 +102,7 @@ func TestFinalStageSeparatesDatabaseFromExternalMedia(t *testing.T) {
 				return nil, fmt.Errorf("unexpected Docker mutation: %v", c.Args)
 			})
 			base := filepath.Join(root, "backup-state/finals", s.Final.ID)
-			err := e.stage(context.Background(), root, base, s.Final.ID, s)
+			err := e.stage(context.Background(), root, base, filepath.Join(base, "pending"), s.Final.ID, s)
 			if strings.Contains(scenario, "provider") {
 				if err == nil || !strings.Contains(err.Error(), "TUWUNEL_MEDIA_STORAGE_PROVIDERS") {
 					t.Fatalf("unsupported media backend accepted: %v", err)

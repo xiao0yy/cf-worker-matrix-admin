@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -223,5 +224,105 @@ func TestSnapshotCapacityRejectsInvalidAndOversizedBackup(t *testing.T) {
 		if _, err := e.snapshotSpace(context.Background(), Repository{}, "id"); err == nil {
 			t.Fatal("invalid size passed", data)
 		}
+	}
+}
+
+func TestIndependentBackupPoliciesAndResumedConfiguration(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		e, _, _, point := catalogFixture(t)
+		ctx := context.Background()
+		base := backupBase(e.Host.Root, "")
+		primary := filepath.Join(base, "pending")
+		alternate := filepath.Join(base, "pending-alternate")
+		stage := func(path string, job BackupJob) {
+			bundle, meta := bundleFixture(t, path)
+			meta.Software = point.Software
+			saveBundle(t, bundle, meta)
+			must(t, payload.Pack(bundle, filepath.Join(path, "configuration.json")))
+			must(t, local.JSON(filepath.Join(path, "job.json"), job))
+		}
+		stage(primary, BackupJob{Schema: 1, Run: "interrupted", Full: !full})
+		offline := errors.New("new stage attempted")
+		e.Runner = runFunc(func(_ context.Context, c Command) ([]byte, error) {
+			if c.Args[0] != "inspect" {
+				t.Fatal("expected new checkpoint", c.Args)
+			}
+			return nil, offline
+		})
+		if err := e.Backup(ctx, full); !errors.Is(err, offline) {
+			t.Fatal("other mode was blocked", err)
+		}
+		if _, err := os.Stat(filepath.Join(primary, "job.json")); err != nil {
+			t.Fatal("lost primary retry", err)
+		}
+		raw, _, err := e.Store.Get(ctx, point.RepositoryObject)
+		must(t, err)
+		var repo Repository
+		must(t, local.Decode(raw, &repo))
+		job := BackupJob{Schema: 1, Run: "staged", Full: full, Repository: repo, Snapshot: strings.Repeat("9", 64), Verified: true, VerifiedAt: e.stamp()}
+		_, job.IndexMatch, err = e.Store.Get(ctx, e.prefix()+"/latest.json")
+		must(t, err)
+		stage(alternate, job)
+		packed := e.Now().Add(-time.Hour)
+		must(t, os.Chtimes(filepath.Join(alternate, "configuration.json"), packed, packed))
+		write(t, filepath.Join(e.Host.Root, "deploy/telegram/docker-compose.yml"), "live compose changed after staging")
+		e.Runner = runFunc(func(_ context.Context, c Command) ([]byte, error) {
+			if strings.HasSuffix(strings.Join(c.Args, " "), "cat config") {
+				return []byte(`{"id":"` + repo.ID + `"}`), nil
+			}
+			t.Fatal("unexpected subprocess", c.Name)
+			return nil, nil
+		})
+		must(t, e.Backup(ctx, full))
+		p, _, err := e.readPoint(ctx, "", "")
+		must(t, err)
+		if p.Snapshot != job.Snapshot || (p.Verification == "full-restore") != full {
+			t.Fatal("published wrong verification policy")
+		}
+		out, _, err := e.configuration(ctx, p, t.TempDir())
+		must(t, err)
+		saved, err := os.ReadFile(filepath.Join(out, "payload/telegram/config/docker-compose.yml"))
+		must(t, err)
+		var success map[string]any
+		must(t, local.ReadJSON(filepath.Join(base, "last-success.json"), &success))
+		if string(saved) != "bridge compose" || success["resumed"] != true || success["configuration_packed_at"] != packed.UTC().Format(time.RFC3339Nano) || success["data_time"] != p.Time {
+			t.Fatal("resumed configuration not reported accurately")
+		}
+		requireRemoved(t, primary)
+		requireRemoved(t, alternate)
+		if !full {
+			requireRemoved(t, filepath.Join(base, "last-full-verify.json"))
+		}
+	}
+}
+
+func TestLargeRetentionPlanPublishesBoundedTaskAndExactReviewCopy(t *testing.T) {
+	e, _, store, base := catalogFixture(t)
+	for i := 1; i < 15000; i++ {
+		p := base
+		p.Snapshot = fmt.Sprintf("%064x", i)
+		p.Time = e.Now().Add(-time.Duration(i) * 15 * time.Minute).Format(time.RFC3339)
+		store.data[e.prefix()+"/points/"+p.Snapshot+".json"] = release.JSON(p)
+	}
+	r := taskRequest(e, "storage-plan")
+	r.Parameters = management.Parameters{KeepLast: 10, KeepDays: 7}
+	result, err := e.RetentionPlan(context.Background(), r)
+	must(t, err)
+	task := management.Task{Schema: 1, Request: r, State: "SUCCEEDED", Updated: e.stamp(), Result: result}
+	if n := len(release.JSON(task)); n > 4096 {
+		t.Fatalf("large task: %d bytes", n)
+	}
+	digest := result.(map[string]any)["plan_sha256"].(string)
+	localPlan, err := local.Private(filepath.Join(e.Host.Root, "agent/plans", r.ID+".json"))
+	must(t, err)
+	review := store.data["cluster/"+e.Cluster+"/storage-plans/"+digest+".json"]
+	if len(review) <= 1<<20 || local.Digest(review) != digest || string(review) != string(localPlan) {
+		t.Fatal("missing or incomplete review copy")
+	}
+	var plan StoragePlan
+	must(t, local.Decode(review, &plan))
+	summary := result.(map[string]any)["plan"].(map[string]any)
+	if len(plan.Keep)+len(plan.Delete) != 15000 || summary["keep_count"] != len(plan.Keep) || summary["delete_count"] != len(plan.Delete) {
+		t.Fatal("plan totals differ")
 	}
 }

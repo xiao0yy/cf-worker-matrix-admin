@@ -364,3 +364,55 @@ func TestBackupScratchLeaseHelper(t *testing.T) {
 	_, err = (ExecRunner{}).Run(ctx, Command{Name: exe, Args: []string{"-test.run=^TestBackupScratchLeaseHelper$"}, Env: []string{"MATRIX_TEST_LEASE_ROOT=" + root, "MATRIX_TEST_LEASE_ROLE=child"}})
 	must(t, err)
 }
+
+func TestFailedCheckpointSignalRetriesWithoutDeletingLateData(t *testing.T) {
+	e, _ := cleanupFixture(t)
+	base := backupBase(e.Host.Root, "")
+	data := filepath.Join(e.Host.Root, "deploy/tuwunel/data")
+	var c Container
+	c.ID, c.State.Running, c.State.StartedAt = "producer", true, "start"
+	c.Config.Env = []string{`TUWUNEL_MEDIA_STORAGE_PROVIDERS=["media_s3"]`, "TUWUNEL_STORAGE_PROVIDER__MEDIA_S3__S3__BASE_PATH=media", `TUWUNEL_ADMIN_SIGNAL_EXECUTE=["` + checkpointCommand + `"]`}
+	c.Mounts = append(c.Mounts, struct{ Source, Destination string }{data, "/var/lib/tuwunel"})
+	calls := 0
+	failure := errors.New("signal not acknowledged")
+	e.Runner = runFunc(func(_ context.Context, cmd Command) ([]byte, error) {
+		switch cmd.Args[0] {
+		case "inspect":
+			return json.Marshal([]Container{c})
+		case "exec", "logs":
+			return nil, nil
+		case "kill":
+			calls++
+			return nil, failure
+		}
+		return nil, errors.New("unexpected Docker call")
+	})
+	ctx := context.Background()
+	start := e.Now()
+	for i, age := range []time.Duration{0, 15 * time.Minute, 25 * time.Hour, 7 * 24 * time.Hour} {
+		e.Now = func() time.Time { return start.Add(age) }
+		must(t, e.SweepBackupScratch(ctx))
+		if i >= 2 && workspaceRead(t, base).State != "CLEANED" {
+			t.Fatal("undelivered request blocked expiration")
+		}
+		if err := e.Backup(ctx, false); !errors.Is(err, failure) || calls != i+1 {
+			t.Fatalf("at %v, got %d attempts: %v", age, calls, err)
+		}
+	}
+	// Immediate retries must not duplicate an ambiguous delivery.
+	if err := e.Backup(ctx, false); err == nil || calls != 4 {
+		t.Fatalf("immediate retry sent another signal: %v", err)
+	}
+	// Docker may have delivered USR2 despite a client error.
+	late := filepath.Join(data, "checkpoint-restic/partial.sst")
+	write(t, late, "partial")
+	e.Now = func() time.Time { return start.Add(7*24*time.Hour + 15*time.Minute) }
+	limited, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if err := e.Backup(limited, false); !errors.Is(err, context.DeadlineExceeded) || calls != 4 {
+		t.Fatalf("resent signal over active checkpoint: %d, %v", calls, err)
+	}
+	if _, err := os.Stat(late); err != nil {
+		t.Fatal("partial checkpoint lost", err)
+	}
+}

@@ -56,6 +56,7 @@ type backupWorkspace struct {
 	Expires    string  `json:"retry_until,omitempty"`
 	Reason     string  `json:"reason,omitempty"`
 	Error      string  `json:"error,omitempty"`
+	Alternate  bool    `json:"alternate_pending,omitempty"`
 	Checkpoint string  `json:"checkpoint_cleanup,omitempty"`
 }
 
@@ -109,6 +110,47 @@ func (e *Engine) beginBackupWorkspace(root, op string, s Status) (backupWorkspac
 	}
 	w.State, w.Updated, w.Error, w.Reason = "RUNNING", e.stamp(), "", ""
 	return w, local.JSON(filepath.Join(base, "workspace.json"), w)
+}
+
+// Keep at most one immutable attempt per verification policy. Both use the
+// same checkpoint producer, retry deadline and latest-index CAS. Publishing
+// retires both attempts: the other can no longer safely advance that index.
+func (w *backupWorkspace) pendingPath(base string, full bool) (string, error) {
+	pending := filepath.Join(base, "pending")
+	if err := local.SafePath(pending); err != nil {
+		return "", err
+	}
+	if w.Operation != "" {
+		return pending, nil
+	}
+	var prior BackupJob
+	err := local.ReadJSON(filepath.Join(pending, "job.json"), &prior)
+	if errors.Is(err, os.ErrNotExist) {
+		return pending, nil // Before the job is created, staging is policy-independent.
+	}
+	if err != nil {
+		return "", err
+	}
+	if prior.Schema != 1 || !local.SafeID(prior.Run) {
+		return "", errors.New("invalid backup journal")
+	}
+	if prior.Full == full {
+		return pending, nil
+	}
+	alternate := filepath.Join(base, "pending-alternate")
+	if err = local.SafePath(alternate); err != nil {
+		return "", err
+	}
+	if !w.Alternate {
+		if _, err = os.Lstat(alternate); !errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("untracked alternate backup requires inspection")
+		}
+		w.Alternate = true
+		if err = local.JSON(filepath.Join(base, "workspace.json"), w); err != nil {
+			return "", err
+		}
+	}
+	return alternate, nil
 }
 
 func (e *Engine) finishBackupWorkspace(root string, w backupWorkspace, result error) {
@@ -206,6 +248,39 @@ func (e *Engine) cleanBackupWorkspace(ctx context.Context, root, base string, w 
 	_ = local.JSON(filepath.Join(base, "workspace.json"), w)
 }
 
+func (e *Engine) checkpointDisposition(ctx context.Context, root, base string, req checkpointRequest) (string, error) {
+	at, err := time.Parse(time.RFC3339Nano, req.At)
+	if err != nil || req.Container.ID == "" {
+		return "", errors.New("invalid checkpoint producer record")
+	}
+	if _, err = os.Lstat(filepath.Join(base, "preparing/bundle/payload/database")); err == nil {
+		return "staged", nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if _, err = os.Lstat(filepath.Join(root, "deploy/tuwunel/data/checkpoint-restic")); errors.Is(err, os.ErrNotExist) {
+		// A recent signal may still take effect. After the wait window, only
+		// retire the empty intent, never unlink a tree that appears later.
+		if e.Now().Sub(at) < checkpointWait {
+			return "", errors.New("检查点请求仍在等待响应，稍后自动重试")
+		}
+		return "absent", nil
+	} else if err != nil {
+		return "", err
+	}
+	// Inspect the actual producer, even if a replacement now uses its name.
+	c, err := e.inspect(ctx, req.Container.ID)
+	if err != nil {
+		return "", fmt.Errorf("无法确认检查点生产者已结束：%w", err)
+	}
+	if sameContainer(req.Container, c) && c.State.Running {
+		if err = e.checkpointComplete(ctx, req); err != nil {
+			return "", fmt.Errorf("检查点仍可能生成，保留请求记录并稍后重试：%w", err)
+		}
+	}
+	return "remove", nil
+}
+
 func (e *Engine) removeBackupScratch(ctx context.Context, root, base string, w *backupWorkspace) error {
 	lease, err := lockBackupScratch(root)
 	if err != nil {
@@ -213,35 +288,21 @@ func (e *Engine) removeBackupScratch(ctx context.Context, root, base string, w *
 	}
 	defer lease.Close()
 	paths := []string{filepath.Join(base, "preparing"), filepath.Join(base, "pending"), filepath.Join(base, "interrupted-checkpoint")}
+	if w.Alternate && w.Operation == "" {
+		paths = append(paths, filepath.Join(base, "pending-alternate"))
+	}
 	// A checkpoint can outlive the backup process that sent USR2. Do not race
 	// Tuwunel's asynchronous producer or lose its request/identity evidence.
-	if w.Checkpoint != "" && w.Checkpoint != "staged" && w.Checkpoint != "remove" {
+	if w.Checkpoint != "" && w.Checkpoint != "staged" && w.Checkpoint != "absent" && w.Checkpoint != "remove" {
 		return errors.New("invalid checkpoint cleanup disposition")
 	}
 	if w.Operation == "" && w.Checkpoint == "" {
 		var req checkpointRequest
 		err := local.ReadJSON(filepath.Join(base, "preparing/request.json"), &req)
 		if err == nil {
-			if _, er := time.Parse(time.RFC3339Nano, req.At); er != nil || req.Container.ID == "" {
-				return errors.New("invalid checkpoint producer record")
-			}
-			if _, er := os.Lstat(filepath.Join(base, "preparing/bundle/payload/database")); errors.Is(er, os.ErrNotExist) {
-				// Inspect the actual producer, not a replacement using the same
-				// container name: the old container might have been renamed.
-				c, er := e.inspect(ctx, req.Container.ID)
-				if er != nil {
-					return fmt.Errorf("无法确认检查点生产者已结束：%w", er)
-				}
-				if sameContainer(req.Container, c) && c.State.Running {
-					if er = e.checkpointComplete(ctx, req); er != nil {
-						return fmt.Errorf("检查点仍可能生成，保留请求记录并稍后重试：%w", er)
-					}
-				}
-				w.Checkpoint = "remove"
-			} else if er != nil {
-				return er
-			} else {
-				w.Checkpoint = "staged"
+			w.Checkpoint, err = e.checkpointDisposition(ctx, root, base, req)
+			if err != nil {
+				return err
 			}
 			// Commit the producer decision before unlinking any of its evidence.
 			// A restart during deletion must not depend on old Docker log lines.
@@ -424,7 +485,7 @@ func (e *Engine) sweepBackupRoot(ctx context.Context, root string, s Status, rep
 		}
 		var w backupWorkspace
 		if err = local.ReadJSON(filepath.Join(base, "workspace.json"), &w); errors.Is(err, os.ErrNotExist) {
-			for _, name := range []string{"preparing", "pending", "interrupted-checkpoint"} {
+			for _, name := range []string{"preparing", "pending", "pending-alternate", "interrupted-checkpoint"} {
 				if _, er := os.Lstat(filepath.Join(base, name)); er == nil {
 					report.State = "BLOCKED"
 					report.Items = append(report.Items, backupWorkspace{State: "UNTRACKED", Reason: "旧版临时目录缺少归属记录", Error: "请由 Agent 核实目录归属后清理；自动回收不会猜测删除"})

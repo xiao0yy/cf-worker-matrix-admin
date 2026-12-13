@@ -98,6 +98,17 @@ func TestRegisteredCleanupProtectsUnclassifiedAndCurrentData(t *testing.T) {
 		t.Fatal("cleanup removed a running producer's inputs")
 	}
 	producer()
+	input := filepath.Join(backupBase(root, ""), "pending/bundle/payload/database/child.sst")
+	write(t, input, "in use")
+	child, err := lockBackupScratch(root)
+	must(t, err)
+	if _, err = e.CleanupApply(context.Background(), r); err == nil {
+		t.Fatal("cleanup ignored a surviving backup child")
+	}
+	if _, err = os.Stat(input); err != nil {
+		t.Fatal("child input disappeared", err)
+	}
+	must(t, child.Close())
 	_, err = e.CleanupApply(context.Background(), r)
 	must(t, err)
 	_, err = e.CleanupApply(context.Background(), r)
@@ -123,4 +134,44 @@ func TestClosedOperationPauseClearsWithoutTouchingLaterPause(t *testing.T) {
 			t.Fatal("pause ownership not respected", id, err)
 		}
 	}
+}
+
+func TestCompletedHandoverRetriesTimerUntilSuccessOnly(t *testing.T) {
+	e := testEngine(t)
+	op := control.FinalOperation{ID: "done", Mode: "planned", Source: "node-a", Target: "node-b", Epoch: 1, NextEpoch: 2, Phase: "ONLINE"}
+	s := Status{Instance: op.Target, Cluster: e.Cluster, Epoch: 2, Serving: true, Control: &control.State{Owner: op.Target, Epoch: 2, Phase: "ONLINE", Operation: []byte("null"), Completed: &op}, Handover: &control.TargetOperation{FinalOperation: op, MayWrite: true}}
+	fakeController(t, e, &s, nil)
+	calls := 0
+	e.Runner = runFunc(func(_ context.Context, c Command) ([]byte, error) {
+		if strings.Join(c.Args, " ") != "enable --now matrix-backup.timer" {
+			t.Fatal("unexpected command", c.Args)
+		}
+		calls++
+		if calls == 1 {
+			return nil, errors.New("systemd unavailable")
+		}
+		return nil, nil
+	})
+	if err := e.Handover(context.Background()); err == nil {
+		t.Fatal("timer failure was ignored")
+	}
+	must(t, e.clearOperationPause(op.ID))
+	for range 3 {
+		must(t, e.Handover(context.Background()))
+	}
+	if calls != 2 {
+		t.Fatal("expected one failed and one successful activation", calls)
+	}
+}
+
+func TestRetiredSourceDoesNotReplayRelease(t *testing.T) {
+	e := testEngine(t)
+	op := control.FinalOperation{ID: "released", Mode: "planned", Source: "node-a", Target: "node-b", Epoch: 1, NextEpoch: 2, Phase: "RELEASED"}
+	final := op
+	final.Phase = "RETIRED"
+	s := Status{Instance: op.Source, Cluster: e.Cluster, Epoch: 1, Blocked: true, Control: &control.State{Epoch: 1, Phase: "RELEASED", Operation: release.JSON(op)}, Final: &final}
+	fakeController(t, e, &s, func(action string) error { return errors.New("unexpected replay: " + action) })
+	must(t, e.Handover(context.Background()))
+	s.Control = &control.State{Epoch: 2, Owner: op.Target, Phase: "ONLINE", Operation: []byte("null"), Completed: &op}
+	must(t, e.Handover(context.Background()))
 }

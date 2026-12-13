@@ -201,6 +201,8 @@ test("overview separates backup file verification from a restore and startup tes
 test("backup details show logical size and a real zero increment without fetching data", () => {
   const c = browser(() => { throw Error("backup details must use the existing report"); });
   const state = fixture(), backup = state.instances[0].agent.backup_observation;
+  backup.resumed = true;
+  backup.configuration_packed_at = backup.data_time;
   backup.statistics = {
     schema: 1, snapshot_id: backup.snapshot_id,
     logical_bytes: 2 ** 40, added_packed_bytes: 0, duration_seconds: 72.5,
@@ -210,9 +212,11 @@ test("backup details show logical size and a real zero increment without fetchin
   setSnapshot(c, state);
   evaluate(c, "openBackup()");
   const detail = c.document.getElementById("backup-detail");
+  assert.match(c.document.getElementById("backup-time").textContent, /续传上次采集的备份 · 数据截至/);
   const metrics = [...detail.querySelectorAll(".backup-statistics dd")].map((x) => x.textContent);
   assert.deepEqual(metrics, ["1 TiB", "0 B", "1 分钟 12 秒"]);
   assert.match(detail.textContent, /1,250 个（新增 0 · 修改 0 · 未变化 1,250）/);
+  assert.match(detail.textContent, /配置打包.*沿用上次打包的配置/);
   assert.match(detail.textContent, /不代表仓库总占用/);
   assert.match(detail.textContent, /耗时仅含 restic 备份阶段/);
 });
@@ -943,4 +947,99 @@ test("new handover explains a paused source or target and unpauses the correct i
     resume.onclick();
     assert.deepEqual(calls, [[i.id, "handover-continue"]]);
   }
+});
+
+test("takeover retains loaded recovery points and commits each successful page once", async () => {
+  const offsets = [], data = fixture();
+  const points = Array.from({ length: 301 }, (_, i) => ({
+    snapshot_id: String(i + 1).padStart(64, "0"),
+    point_sha256: "a".repeat(64),
+    data_time: new Date(Date.now() - i * 900000).toISOString(),
+  }));
+  let fail = true;
+  const c = browser(async (path) => {
+    const offset = Number(path.split("=")[1]);
+    offsets.push(offset);
+    if (offset === 200 && fail) {
+      fail = false;
+      return Response.json({ error: "稍后重试" }, { status: 503 });
+    }
+    return Response.json({
+      points: points.slice(offset, offset + 100),
+      tasks: [], points_truncated: offset + 100 < points.length,
+    });
+  });
+  for (const i of data.instances) {
+    i.agent.management_protocol = 1;
+    i.agent.actions = ["force-takeover"];
+    i.report.blocked = !i.report.serving;
+  }
+  setSnapshot(c, data);
+  vm.runInContext(readFileSync(new URL("../web/management.js", import.meta.url), "utf8"), c);
+  const get = (id) => c.document.getElementById(id);
+  await c.window.Management.load(true);
+  await Promise.all([get("catalog-more").onclick(), get("catalog-more").onclick()]);
+  await c.window.Management.openTakeover();
+  const select = get("takeover-point"), more = get("takeover-more");
+  assert.equal(select.children.length, 200);
+  select.value = points[175].snapshot_id;
+  await more.onclick();
+  assert.match(get("takeover-page-error").textContent, /稍后重试/);
+  assert.equal(select.value, points[175].snapshot_id);
+  await more.onclick();
+  await c.window.Management.load(true);
+  await more.onclick();
+  assert.equal(select.children.length, 301);
+  assert.equal(select.value, points[175].snapshot_id);
+  assert.equal(more.hidden, true);
+  assert.deepEqual(offsets, [0, 100, 200, 200, 300]);
+  get("takeover-note").value = "已切断旧机网络";
+  get("takeover-confirm").value = "强制接管";
+  get("takeover-loss").checked = get("takeover-route").checked = true;
+  for (const check of get("takeover-isolated").querySelectorAll("input"))
+    check.checked = true;
+  evaluate(c, "send = async (command) => { window.submitted = command; }");
+  await get("takeover-form").onsubmit({ preventDefault() {} });
+  assert.equal(c.window.submitted.parameters.snapshot_id, points[175].snapshot_id);
+  assert.equal(c.window.submitted.parameters.point_sha256, points[175].point_sha256);
+});
+
+test("large plan review survives refresh and offers apply only for a matching list", async () => {
+  const state = fixture(), sha = "a".repeat(64),
+    plan = { id: "large-plan", at: new Date().toISOString(), delete_count: 1001, keep_count: 1 },
+    task = { request: { target: "node-a", action: "storage-plan", id: plan.id },
+      state: "SUCCEEDED", result: { plan, plan_sha256: sha } };
+  const owner = state.instances[0];
+  owner.agent.management_protocol = 1;
+  owner.agent.actions = ["storage-apply"];
+  owner.report.blocked = true;
+  owner.report.serving = false;
+  let mismatch = false;
+  const c = browser(async (path) => {
+    if (path.startsWith("/api/catalog")) return Response.json({ points: [], tasks: [task] });
+    assert.equal(path, "/api/storage-plan?target=node-a&id=large-plan&sha256=" + sha);
+    return Response.json({ id: plan.id, plan_sha256: mismatch ? "bad" : sha,
+      delete_snapshots: Array.from({length: 1001}, (_, i) => "snapshot-" + i),
+      keep_snapshots: ["retained"] });
+  });
+  setSnapshot(c, state);
+  vm.runInContext(readFileSync(new URL("../web/management.js", import.meta.url), "utf8"), c);
+  await c.window.Management.load(true);
+  c.window.Management.selectTab("storage");
+  const get = (id) => c.document.getElementById(id);
+  const open = () => get("cleanup-plans").querySelector("button").onclick();
+  await open();
+  c.window.Management.render();
+  const list = get("storage-review-list");
+  assert.match(list.textContent, /snapshot-499/);
+  assert.doesNotMatch(list.textContent, /snapshot-500/);
+  list.querySelectorAll("button")[1].onclick();
+  assert.match(list.textContent, /snapshot-500/);
+  assert.match(list.textContent, /retained/);
+  assert.equal(get("storage-review-actions").querySelector("button").disabled, false);
+  get("storage-review").close();
+  mismatch = true;
+  await open();
+  assert.match(get("storage-review-status").textContent, /不匹配/);
+  assert.equal(get("storage-review-actions").querySelector("button"), null);
 });

@@ -1,4 +1,4 @@
-import {ManagementError,managementActions,validateParameters,validateManagementTarget,catalog,releases} from './management.js';
+import {ManagementError,managementActions,validateParameters,validateManagementTarget,catalog,storagePlan,releases} from './management.js';
 import {verifyAccess} from './access.js';
 const encoder = new TextEncoder();
 const actions = new Set(['probe', 'handover-request', 'handover-resume', 'handover-cancel', 'fence-local', 'resume-local', 'source-resume']);
@@ -154,7 +154,8 @@ export default {async fetch(request,env){
     if(request.method==='OPTIONS')return new Response(null,{status:204,headers:{'Cache-Control':'no-store'}});
     let result;
     if(request.method==='GET'&&url.pathname==='/api/status')result=await status(env);
-    else if(request.method==='GET'&&url.pathname==='/api/catalog')result=await catalog(env,{prefix,jsonObject,allObjects},Number(url.searchParams.get("offset")||0));
+    else if(request.method==='GET'&&url.pathname==='/api/catalog')result=await catalog(env,{prefix,allObjects},Number(url.searchParams.get("offset")||0));
+    else if(request.method==='GET'&&url.pathname==='/api/storage-plan')result=await storagePlan(env,prefix(env),url.searchParams);
     else if(request.method==='GET'&&url.pathname==='/api/releases')result=await releases(env,{prefix,jsonObject});
     else if(request.method==='GET'&&url.pathname==='/api/diagnostic')result=await diagnostics(env);
     else if(request.method==='POST'&&url.pathname==='/api/instance-info')result=await saveInstanceInfo(env,await body(request));
