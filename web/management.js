@@ -2,7 +2,7 @@
 window.Management = (() => {
   let catalog = { points: [], tasks: [] },
     catalogAt = 0,
-    loading = false,
+    loading = null,
     loadError = "",
     releases = [],
     releasesAt = 0,
@@ -200,39 +200,51 @@ window.Management = (() => {
       unavailable: !!loadError,
     };
   }
+  function mergePage(previous, next, key) {
+    const entries = new Map(previous.map((item) => [key(item), item]));
+    for (const item of next) {
+      const prior = entries.get(key(item));
+      if (prior?.point_sha256 && prior.point_sha256 !== item.point_sha256)
+        throw new Error("恢复点校验值发生变化，请关闭窗口并刷新目录。");
+      entries.set(key(item), item);
+    }
+    return [...entries.values()];
+  }
   async function load(force = false, append = false) {
+    if (loading) return loading;
     if (
       !snapshot ||
-      loading ||
+      ($("takeover-dialog").open && !append) ||
       (!force &&
-        (($("page-tools").hidden &&
-          $("page-switch").hidden &&
-          !$("takeover-dialog").open) ||
+        (($("page-tools").hidden && $("page-switch").hidden) ||
+          (page > 0 && !$("page-tools").hidden && tab === "backups") ||
           Date.now() - catalogAt < 30000))
     )
       return;
-    if (!append) page = 0;
-    loading = true;
-    $("catalog-refresh").disabled = true;
-    try {
-      const result = await api("/api/catalog?offset=" + page * 100);
-      catalog = append
-        ? {
-            ...result,
-            points: [...catalog.points, ...result.points],
-            tasks: [...catalog.tasks, ...result.tasks],
-          }
-        : result;
-      catalogAt = Date.now();
-      loadError = "";
-    } catch (e) {
-      loadError = e.message;
-    } finally {
-      loading = false;
-      $("catalog-refresh").disabled = false;
-      render();
-      renderSwitch();
-    }
+    const next = append ? page + 1 : 0;
+    const controls = ["catalog-refresh", "catalog-more", "tasks-more", "takeover-more"];
+    for (const id of controls) $(id).disabled = true;
+    loading = api("/api/catalog?offset=" + next * 100)
+      .then((result) => {
+        catalog = append
+          ? {
+              ...result,
+              points: mergePage(catalog.points, result.points, (p) => p.snapshot_id),
+              tasks: mergePage(catalog.tasks, result.tasks, (t) => t.request?.target + "/" + t.request?.id),
+            }
+          : result;
+        page = next;
+        if (!append) catalogAt = Date.now();
+        loadError = "";
+      })
+      .catch((e) => { loadError = e.message; })
+      .finally(() => {
+        loading = null;
+        for (const id of controls) $(id).disabled = false;
+        render();
+        renderSwitch();
+      });
+    return loading;
   }
   async function loadReleases(force = false) {
     if (
@@ -459,6 +471,64 @@ window.Management = (() => {
       `入口：${i?.report?.serving ? "已开放" : "已关闭"}。Telegram 双向投递：${h?.telegram_delivery === "operator_verified_both_directions" ? "人工验证通过（" + time(h.delivery_verified_at) + "）" : "尚未验证"}。容器运行或 HTTP 检查通过不代表群消息双向正常。`,
     );
   }
+  function snapshotList(label, ids, open) {
+    const section = node("details", "task-detail"), content = node("pre");
+    section.open = open;
+    section.append(node("summary", "", label + "（" + ids.length + "）"), content);
+    let offset = 0;
+    const prev = button("上一页", () => show(offset - 500)),
+      next = button("下一页", () => show(offset + 500)),
+      range = node("span", "small muted");
+    function show(start) {
+      offset = start;
+      const end = Math.min(ids.length, start + 500);
+      content.textContent = ids.slice(start, end).join("\n") || "无";
+      content.scrollTop = 0;
+      prev.disabled = start === 0;
+      next.disabled = end === ids.length;
+      range.textContent = " " + (start + 1) + "–" + end + " ";
+    }
+    if (ids.length > 500) section.append(prev, range, next);
+    show(0);
+    return section;
+  }
+  async function reviewStoragePlan(i, task) {
+    const dialog = $("storage-review"), list = $("storage-review-list"),
+      controls = $("storage-review-actions"), p = task.result.plan,
+      sha = task.result.plan_sha256;
+    list.replaceChildren();
+    controls.replaceChildren();
+    dialog.dataset.plan = sha;
+    text("storage-review-status", "正在读取并核验清单…");
+    dialog.showModal();
+    try {
+      const result = await api(
+        "/api/storage-plan?target=" + encodeURIComponent(i.id) +
+        "&id=" + encodeURIComponent(p.id) + "&sha256=" + encodeURIComponent(sha),
+      );
+      if (!dialog.open || dialog.dataset.plan !== sha) return;
+      if (result.id !== p.id || result.plan_sha256 !== sha ||
+          result.delete_snapshots?.length !== p.delete_count ||
+          result.keep_snapshots?.length !== p.keep_count)
+        throw new Error("清单与所选计划不匹配，请刷新。");
+      text("storage-review-status",
+        instanceLabel(i) + " · 删除 " + p.delete_count + " 个，保留 " + p.keep_count + " 个");
+      list.append(
+        snapshotList("待删除", result.delete_snapshots, true),
+        snapshotList("保留", result.keep_snapshots, false),
+      );
+      const apply = button("确认执行计划", () => {
+        dialog.close();
+        return queue(i.id, "storage-apply", { plan_id: p.id, plan_sha256: sha });
+      });
+      const reason = blocker(findInstance(i.id), "storage-apply");
+      apply.disabled = !!reason;
+      if (reason) controls.append(node("span", "small muted", reason));
+      controls.append(apply);
+    } catch (error) {
+      if (dialog.dataset.plan === sha) text("storage-review-status", error.message);
+    }
+  }
   function renderPlans(i) {
     renderBackupCleanup(i);
     const rows = catalog.tasks
@@ -478,11 +548,15 @@ window.Management = (() => {
             "strong",
             "",
             t.request.action === "storage-plan"
-              ? `删除 ${p.delete_snapshots.length} 个旧恢复点，保留 ${p.keep_snapshots.length} 个`
+              ? `删除 ${p.delete_count ?? p.delete_snapshots.length} 个旧恢复点，保留 ${p.keep_count ?? p.keep_snapshots.length} 个`
               : `删除 ${p.paths.length} 处本地数据，约 ${(p.bytes / 1048576).toFixed(1)} MiB`,
           ),
           node("span", "small muted", time(p.at)),
         );
+        if (t.request.action === "storage-plan" && !Array.isArray(p.delete_snapshots)) {
+          row.append(copy, button("核对回收清单", () => reviewStoragePlan(i, t)));
+          return row;
+        }
         const details = node("details", "task-detail"),
           list = node(
             "pre",
@@ -534,8 +608,22 @@ window.Management = (() => {
     }
     replaceContent($("backup-cleanup"), rows);
   }
+  function renderTakeoverPoints() {
+    const select = $("takeover-point");
+    select.replaceChildren(
+      ...catalog.points.map((p) => {
+        const o = node("option", "", time(p.data_time) + " · " + p.snapshot_id.slice(0, 12));
+        o.value = p.snapshot_id;
+        return o;
+      }),
+    );
+    $("takeover-more").hidden = !catalog.points_truncated;
+  }
   async function openTakeover() {
-    await load(true);
+    if (loading) await loading;
+    if (!catalogAt || loadError || (!page && Date.now() - catalogAt >= 30000))
+      await load(true);
+    if ($("takeover-dialog").open) return;
     if (loadError) {
       notice(loadError, true);
       return;
@@ -554,17 +642,8 @@ window.Management = (() => {
         return o;
       }),
     );
-    $("takeover-point").replaceChildren(
-      ...catalog.points.map((p) => {
-        const o = node(
-          "option",
-          "",
-          time(p.data_time) + " · " + p.snapshot_id.slice(0, 12),
-        );
-        o.value = p.snapshot_id;
-        return o;
-      }),
-    );
+    renderTakeoverPoints();
+    text("takeover-page-error", "");
     $("takeover-note").value = "";
     $("takeover-confirm").value = "";
     $("takeover-loss").checked = false;
@@ -695,13 +774,18 @@ window.Management = (() => {
       note: "both-directions-received",
     });
   $("release-refresh").onclick = () => loadReleases(true);
-  $("catalog-refresh").onclick = () => {
-    page = 0;
-    load(true);
-  };
-  $("catalog-more").onclick = $("tasks-more").onclick = () => {
-    page++;
-    load(true, true);
+  $("catalog-refresh").onclick = () => load(true);
+  $("catalog-more").onclick = $("tasks-more").onclick = () => load(true, true);
+  $("takeover-more").onclick = async () => {
+    if (loading) return;
+    await load(true, true);
+    if (!$("takeover-dialog").open) return;
+    text("takeover-page-error", loadError);
+    if (loadError) return;
+    const selected = $("takeover-point").value;
+    renderTakeoverPoints();
+    if (selected) $("takeover-point").value = selected;
+    pointNote();
   };
   $("force-open").onclick = openTakeover;
   $("takeover-target").onchange = renderIsolation;

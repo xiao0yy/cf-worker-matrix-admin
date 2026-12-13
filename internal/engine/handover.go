@@ -283,6 +283,25 @@ func (e *Engine) Handover(ctx context.Context) (err error) {
 		return errors.New("invalid handover ID")
 	}
 	base := filepath.Join(e.Host.Root, "deploy/control/state/handover", op.ID)
+	// Completed operations remain in control.json. Replay only unfinished
+	// local acknowledgements and timer activations.
+	if op.Target != s.Instance && (op.Mode != "planned" || op.Source != s.Instance) {
+		return nil
+	}
+	if op.Source == s.Instance && s.Final != nil && s.Final.ID == op.ID && s.Final.Phase == "RETIRED" && (s.Control.Phase == "RELEASED" || s.Control.Epoch > op.Epoch) {
+		return nil
+	}
+	if s.Control.Phase == "ONLINE" && op.Target == s.Instance && s.Handover != nil && s.Handover.ID == op.ID && s.Handover.Phase == "ONLINE" {
+		var done struct {
+			Operation string `json:"operation_id"`
+			Step      string `json:"step"`
+			State     string `json:"state"`
+			At        string `json:"at"`
+		}
+		if local.ReadJSON(filepath.Join(base, "progress.json"), &done) == nil && done.Operation == op.ID && done.Step == "enable-backup" && done.State == "SUCCEEDED" {
+			return nil
+		}
+	}
 	if err = os.MkdirAll(base, 0700); err != nil {
 		return err
 	}

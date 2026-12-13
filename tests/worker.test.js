@@ -181,7 +181,7 @@ test('catalog excludes retired points and never exposes configuration or reposit
 });
 test('new catalog and release endpoints require Access before any storage reads',async()=>{
  const f=await fixture();f.CONTROL.get=()=>{throw Error('must not read R2');};
- for(const path of ['/api/catalog','/api/releases'])assert.equal((await worker.fetch(new Request('https://admin.example'+path),f.env)).status,401);
+ for(const path of ['/api/catalog','/api/storage-plan','/api/releases'])assert.equal((await worker.fetch(new Request('https://admin.example'+path),f.env)).status,401);
 });
 test('release discovery checks manifest hash and reports explicit installation only',async()=>{
  const f=await fixture(),original=globalThis.fetch;
@@ -212,4 +212,50 @@ test('forced takeover upgrades target only; unavailable old source is not requir
  await assert.rejects(()=>submit(f.env,f.command),/接管目标需先升级/);assert.equal(f.CONTROL.writes.length,0);
  agent.handover_receipt_schema=2;await f.CONTROL.set(root+'agents/B.json',agent);
  assert.equal((await submit(f.env,f.command)).submitted,true);
+});
+
+test('large retention tasks support legacy and new review copies with verified hashes', async () => {
+  const { env, CONTROL } = await fixture();
+  const snapshots = Array.from({ length: 15000 }, (_, i) => i.toString(16).padStart(64, "0"));
+  for (const legacy of [true, false]) {
+    const id = legacy ? "old-plan" : "new-plan";
+    const plan = { schema: 1, id, instance_id: "A", cluster_id: "test", epoch: 1,
+      at: "2026-01-01T00:00:00Z", repository_id: "c".repeat(64),
+      delete_snapshots: snapshots.slice(1), keep_snapshots: snapshots.slice(0, 1) };
+    const raw = JSON.stringify(plan, null, 2) + "\n", sha = await sha256(raw);
+    const task = { schema: 1, state: "SUCCEEDED",
+      request: { cluster_id: "test", action: "storage-plan", target: "A", id },
+      result: { plan_sha256: sha, plan: legacy ? plan : { id, at: plan.at, delete_count: 14999, keep_count: 1 } } };
+    const key = root + "tasks/A/" + id + ".json";
+    await CONTROL.put(key, JSON.stringify(task, null, 2));
+    if (legacy) assert.ok((await CONTROL.get(key)).size > 1024 * 1024);
+    const detail = root + "storage-plans/" + sha + ".json";
+    if (!legacy) await CONTROL.put(detail, raw);
+    const path = "/api/storage-plan?target=A&id=" + id + "&sha256=" + sha;
+    const read = (path) => worker.fetch(request(env, path), env);
+    const page = await read("/api/catalog");
+    assert.equal(page.status, 200);
+    const text = await page.text();
+    assert.ok(text.length < 4096);
+    const summary = JSON.parse(text).tasks.find((t) => t.request.id === id);
+    assert.equal(summary.result.plan.delete_count, 14999);
+    assert.equal(summary.result.plan.keep_count, 1);
+    const reviewed = await read(path);
+    assert.equal(reviewed.status, 200);
+    assert.deepEqual((await reviewed.json()).delete_snapshots, plan.delete_snapshots);
+    assert.equal((await read(path.replace("target=A", "target=../A"))).status, 400);
+    assert.equal((await read(path.replace(sha, "f".repeat(64)))).status, 409);
+    if (legacy) {
+      task.result.plan.delete_snapshots[0] = "a".repeat(64);
+      await CONTROL.set(key, task);
+    } else await CONTROL.put(detail, raw + " ");
+    assert.equal((await read(path)).status, 502);
+  }
+  await CONTROL.set(root + "tasks/A/apply.json", { schema: 1,
+    request: { id: "apply", cluster_id: "test", target: "A", action: "storage-apply" },
+    result: { removed_snapshots: snapshots } });
+  const result = await worker.fetch(request(env, "/api/catalog"), env);
+  const applied = (await result.json()).tasks.find((t) => t.request.id === "apply");
+  assert.equal(applied.result.removed_count, 15000);
+  assert.equal(applied.result.removed_snapshots, undefined);
 });

@@ -80,5 +80,10 @@ isolation_method（powered-off / fully-isolated）、note、accept_data_loss。
 再进行 ETag CAS。声明是操作者提供的外部事实，程序不能证明 VPS 已经断电。
 
 `recovery/v2/retired/ID.json` 为不可变淘汰标记，读取器拒绝这些点；配置和旧索引
-保留用于审计。空间计划只在执行实例本地私密目录保存，R2 task 报告其清单与哈希。
+保留用于审计。空间计划的执行依据始终是实例本地私密目录内的原文件。R2 task
+报告计划的 SHA-256 和清单。超过 1,000 个快照时，实例先将同一份清单写入不可变的
+`cluster/C/storage-plans/SHA256.json`，任务中只报告编号、时间、数量及哈希。
+`GET /api/storage-plan` 在 Access 验证后按 `target`、`id`、`sha256` 核对成功任务及清单，
+也支持旧任务内嵌的大清单。执行前仍会重新验证本地文件、归属、有效期和受保护恢复点。
+大批量回收结果通过计划编号、哈希和删除数量关联原清单。
 `observations/releases.json` 缓存公开版本信息，不属于运行授权。

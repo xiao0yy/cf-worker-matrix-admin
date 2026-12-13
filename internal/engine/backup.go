@@ -17,6 +17,7 @@ import (
 	"time"
 )
 
+const checkpointWait = 5 * time.Minute
 const checkpointCommand = "server checkpoint-database --path /var/lib/tuwunel/checkpoint-restic"
 
 type BackupJob struct {
@@ -114,9 +115,14 @@ func (e *Engine) backup(ctx context.Context, root, op string, full bool) (result
 		_ = lease.Close()
 		e.finishBackupWorkspace(root, workspace, result)
 	}()
-	pending := filepath.Join(base, "pending")
-	if _, err = os.Stat(pending); errors.Is(err, os.ErrNotExist) {
-		if err = e.stage(ctx, root, base, op, s); err != nil {
+	pending, err := workspace.pendingPath(base, full)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stat(pending)
+	resumed := err == nil
+	if errors.Is(err, os.ErrNotExist) {
+		if err = e.stage(ctx, root, base, pending, op, s); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -169,7 +175,7 @@ func (e *Engine) backup(ctx context.Context, root, op string, full bool) (result
 		return errors.New("legacy final backup journal requires explicit reconciliation; refusing full source restore")
 	}
 	if job.Full != full {
-		return errors.New("pending backup verification mode differs; complete it explicitly or reconcile before starting another mode")
+		return errors.New("backup journal does not match its verification policy")
 	}
 	if err = e.verifyRepository(ctx, job.Repository); err != nil {
 		return err
@@ -271,7 +277,12 @@ func (e *Engine) backup(ctx context.Context, root, op string, full bool) (result
 	if err != nil {
 		return err
 	}
-	success := map[string]any{"snapshot_id": job.Snapshot, "verified_at": job.VerifiedAt, "verification": point.Verification, "data_time": meta.Time, "consistency": meta.Consistency, "instance_control": meta.Binding, "telegram_included": true, "media_included": false, "database_startup_verified": job.Startup, "repository_id": job.Repository.ID}
+	success := map[string]any{"resumed": resumed, "snapshot_id": job.Snapshot, "verified_at": job.VerifiedAt, "verification": point.Verification, "data_time": meta.Time, "consistency": meta.Consistency, "instance_control": meta.Binding, "telegram_included": true, "media_included": false, "database_startup_verified": job.Startup, "repository_id": job.Repository.ID}
+	// The private capsule is written once at staging, even if publication is
+	// retried later. Its packing time is independent of the database cutoff.
+	if capsule, statErr := os.Lstat(filepath.Join(pending, "configuration.json")); statErr == nil && capsule.Mode().IsRegular() {
+		success["configuration_packed_at"] = capsule.ModTime().UTC().Format(time.RFC3339Nano)
+	}
 	if stats := readBackupStatistics(pending, job.Snapshot); stats != nil {
 		success["statistics"] = stats
 	}
@@ -316,7 +327,7 @@ func (e *Engine) checkpointComplete(ctx context.Context, req checkpointRequest) 
 	return nil
 }
 
-func (e *Engine) stage(ctx context.Context, root, base, op string, s Status) error {
+func (e *Engine) stage(ctx context.Context, root, base, pending, op string, s Status) error {
 	preparing := filepath.Join(base, "preparing")
 	bundle := filepath.Join(preparing, "bundle")
 	project := filepath.Join(root, "deploy/tuwunel")
@@ -361,7 +372,31 @@ func (e *Engine) stage(ctx context.Context, root, base, op string, s Status) err
 	} else {
 		request := filepath.Join(preparing, "request.json")
 		var req checkpointRequest
-		if _, err = os.Stat(request); errors.Is(err, os.ErrNotExist) {
+		err = local.ReadJSON(request, &req)
+		send := errors.Is(err, os.ErrNotExist)
+		if err != nil && !send {
+			return err
+		}
+		if !send {
+			// An intent is durable before docker kill. A failed/ambiguous send
+			// may still produce data, so never re-signal over an existing tree.
+			at, er := time.Parse(time.RFC3339Nano, req.At)
+			if er != nil || req.Container.ID == "" {
+				return errors.New("invalid checkpoint producer record")
+			}
+			_, staged := os.Lstat(database)
+			_, producing := os.Lstat(filepath.Join(data, "checkpoint-restic"))
+			if errors.Is(staged, os.ErrNotExist) && errors.Is(producing, os.ErrNotExist) {
+				if e.Now().Sub(at) < checkpointWait {
+					return errors.New("上次检查点请求未满 5 分钟，等待生产者响应后再重试")
+				}
+				if !sameContainer(req.Container, c) {
+					return errors.New("Tuwunel changed since checkpoint request")
+				}
+				send = true
+			}
+		}
+		if send {
 			if !c.State.Running || c.State.Restarting {
 				return errors.New("Tuwunel not running")
 			}
@@ -384,14 +419,10 @@ func (e *Engine) stage(ctx context.Context, root, base, op string, s Status) err
 			if _, err = e.docker(ctx, "kill", "--signal", "USR2", c.ID); err != nil {
 				return err
 			}
-		} else if err != nil {
-			return err
-		} else if err = local.ReadJSON(request, &req); err != nil {
-			return err
 		}
 		stamp = req.At
 		if _, err = os.Stat(database); errors.Is(err, os.ErrNotExist) {
-			if err = e.wait(ctx, 5*time.Minute, func() error { return e.checkpointComplete(ctx, req) }); err != nil {
+			if err = e.wait(ctx, checkpointWait, func() error { return e.checkpointComplete(ctx, req) }); err != nil {
 				return err
 			}
 			if err = os.Rename(filepath.Join(data, "checkpoint-restic"), database); err != nil {
@@ -494,7 +525,7 @@ func (e *Engine) stage(ctx context.Context, root, base, op string, s Status) err
 	if err = payload.Pack(bundle, capsule); err != nil {
 		return err
 	}
-	return os.Rename(preparing, filepath.Join(base, "pending"))
+	return os.Rename(preparing, pending)
 }
 
 // S3 configuration lives beside documentation and examples on existing hosts.

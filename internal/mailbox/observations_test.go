@@ -20,7 +20,7 @@ func TestReportPublishesBackupStatisticsWithItsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	stats := map[string]any{"schema": 1, "snapshot_id": strings.Repeat("a", 64), "logical_bytes": 1 << 40, "added_packed_bytes": 0}
-	if err := writeJSON(filepath.Join(p.foundation, "backup-state/tuwunel-restic/last-success.json"), map[string]any{"snapshot_id": strings.Repeat("a", 64), "statistics": stats, "private_field": "must not be reported"}); err != nil {
+	if err := writeJSON(filepath.Join(p.foundation, "backup-state/tuwunel-restic/last-success.json"), map[string]any{"snapshot_id": strings.Repeat("a", 64), "statistics": stats, "resumed": true, "configuration_packed_at": "2026-01-01T00:00:00Z", "private_field": "must not be reported"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeJSON(filepath.Join(p.foundation, "agent/backup-cleanup.json"), map[string]any{"schema": 1, "state": "BLOCKED", "items": []map[string]string{{"state": "CLEANUP_PENDING", "error": "process still using scratch"}}}); err != nil {
@@ -39,7 +39,7 @@ func TestReportPublishesBackupStatisticsWithItsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	want, _ := json.Marshal(stats)
-	if string(report.Backup["statistics"]) != string(want) || report.Backup["private_field"] != nil {
+	if report.Backup["configuration_packed_at"] == nil || string(report.Backup["resumed"]) != "true" || string(report.Backup["statistics"]) != string(want) || report.Backup["private_field"] != nil {
 		t.Fatal("statistics missing or private fields leaked")
 	}
 	if report.Cleanup.State != "BLOCKED" {

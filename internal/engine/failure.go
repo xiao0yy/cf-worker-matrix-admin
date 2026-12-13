@@ -30,6 +30,9 @@ func (e *commandFailure) Unwrap() error { return e.Cause }
 // Publish a classified cause, exit status and exact private log reference; never
 // put arbitrary stderr into R2. Locally recorded logs retain the full detail.
 func commandReason(err error, stderr []byte) string {
+	if errors.Is(err, errOutputLimit) {
+		return errOutputLimit.Error()
+	}
 	if errors.Is(err, context.Canceled) {
 		return "operation interrupted; data retained"
 	}

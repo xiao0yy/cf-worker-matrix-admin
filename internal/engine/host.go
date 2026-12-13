@@ -87,17 +87,24 @@ type Runner interface {
 	Run(context.Context, Command) ([]byte, error)
 }
 type ExecRunner struct{ LogDir string }
+
+var errOutputLimit = errors.New("command output limit exceeded")
+
 type bounded struct {
-	bytes.Buffer
-	limit int
+	// Embedding Buffer would expose ReadFrom and let io.Copy bypass Write.
+	buf      bytes.Buffer
+	limit    int
+	exceeded bool
 }
 
 func (b *bounded) Write(p []byte) (int, error) {
-	if len(p) > b.limit-b.Len() {
-		return 0, errors.New("command output limit exceeded")
+	if len(p) > b.limit-b.buf.Len() {
+		b.exceeded = true
+		return 0, errOutputLimit
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
+func (b *bounded) Bytes() []byte { return b.buf.Bytes() }
 func (r ExecRunner) Run(ctx context.Context, c Command) ([]byte, error) {
 	if c.Timeout == 0 {
 		c.Timeout = 5 * time.Minute
@@ -133,6 +140,8 @@ func (r ExecRunner) Run(ctx context.Context, c Command) ([]byte, error) {
 		}
 		if ctx.Err() != nil {
 			e = ctx.Err()
+		} else if out.exceeded || errout.exceeded {
+			e = errOutputLimit
 		}
 		return nil, &commandFailure{Program: filepath.Base(c.Name), Reason: commandReason(e, append(out.Bytes(), errout.Bytes()...)), Log: log, Cause: e}
 	}

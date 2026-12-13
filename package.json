@@ -13,7 +13,7 @@
   },
   "devDependencies": {
     "linkedom": "0.18.12",
-    "wrangler": "4.148.0"
+    "wrangler": "4.158.0"
   },
   "engines": {
     "node": ">=22"
