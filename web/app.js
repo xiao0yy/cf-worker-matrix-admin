@@ -40,7 +40,7 @@ Object.assign(
       "backup-now": "立即备份",
       "restore-drill": "恢复演练",
       "upgrade-runtime": "升级运行程序",
-      "refresh-config": "刷新备用机配置",
+      "refresh-config": "刷新 nginx 配置",
       "force-takeover": "强制接管",
       "storage-plan": "生成备份清理计划",
       "storage-apply": "执行备份清理",
@@ -81,7 +81,7 @@ const terminalReceipts = new Set(["APPLIED", "FAILED", "UNKNOWN", "REJECTED"]);
 let snapshot = null,
   statusFetchedAt = 0,
   statusError = "",
-  refreshing = false,
+  refreshing = null,
   loginExpired = false;
 let inFlight = false,
   dnsBusy = false,
@@ -548,9 +548,11 @@ async function api(path, method = "GET", payload) {
   if (!res.ok) throw new Error(data.error || "请求失败：HTTP " + res.status);
   return data;
 }
-async function refresh() {
-  if (refreshing || loginExpired) return;
-  refreshing = true;
+function refresh() {
+  if (loginExpired) return;
+  return refreshing ??= fetchStatus().finally(() => { refreshing = null; });
+}
+async function fetchStatus() {
   $("refresh").disabled = true;
   try {
     const next = await api("/api/status");
@@ -575,7 +577,6 @@ async function refresh() {
     );
     text("updated", snapshot ? "刷新失败 · 保留上次观测" : "状态读取失败");
   } finally {
-    refreshing = false;
     $("refresh").disabled = false;
     render();
   }
@@ -604,8 +605,10 @@ function render() {
   renderReceipt();
   window.Management?.load();
   text("raw", snapshot || {});
-  if ($("instance-dialog").open && findInstance(infoTarget))
-    renderInstanceDetail();
+  if ($("instance-dialog").open) {
+    if (findInstance(infoTarget)) renderInstanceDetail();
+    else $("instance-dialog").close();
+  }
 }
 function navigate(page) {
   if (!["overview", "switch", "tools"].includes(page)) page = "overview";
@@ -1187,7 +1190,7 @@ function renderTools() {
     node.title = why || "";
     node.querySelector("small").textContent = why || node.dataset.description;
   }
-  $("edit-selected").disabled = !i;
+  $("edit-selected").disabled = $("storage-registration").disabled = !i;
   $("dns-open").disabled = !currentStatus() || !snapshot?.capabilities?.dns;
   text(
     "dns-capability",
@@ -1210,7 +1213,7 @@ function renderTools() {
         : "没有可关闭的过期未认领指令",
   );
 }
-function openAction(action) {
+function openAction(action, stillAllowed = null) {
   const i = selected(),
     blocked = commandBlocker(i);
   if (blocked) {
@@ -1219,6 +1222,7 @@ function openAction(action) {
   }
   actionContext = {
     action,
+    stillAllowed,
     target: i.id,
     expected: expectedState(),
     bound_epoch: i.report.bound_epoch,
@@ -1239,6 +1243,7 @@ async function submitAction() {
     $("action-confirm").value !== "确认" ||
     !sameState(ctx.expected) ||
     commandBlocker(i) ||
+    (ctx.stillAllowed && !ctx.stillAllowed(i)) ||
     i.report.bound_epoch !== ctx.bound_epoch
   ) {
     text(
@@ -1449,13 +1454,18 @@ function rawDetails(label, value) {
   details.append(element("summary", "", label), record);
   return details;
 }
-function openInstance(id, edit = false) {
+function openInstance(id, edit = false, registration = false) {
+  if (!findInstance(id)) return;
   infoTarget = id;
+  $("registration-editor").open = registration;
+  $("registration-confirm").value = "";
+  text("registration-result", "");
   infoDirty = false;
   renderInstanceDetail();
   $("identity-editor").open = edit;
   text("instance-info-result", "");
   $("instance-dialog").showModal();
+  if (registration) $("registration-editor").querySelector("summary").focus();
 }
 function fillInstanceInfo(force = false) {
   const i = findInstance(infoTarget) || selected();
@@ -1498,6 +1508,59 @@ function renderInstanceDetail() {
   );
   $("instance-detail").replaceChildren(...parts);
   fillInstanceInfo();
+  renderRegistration();
+}
+function registrationBlocker(i) {
+  if (!currentStatus() || !i) return "请先刷新实例列表。";
+  if (infoBusy || inFlight) return "正在提交操作，请稍候。";
+  if (infoDirty) return "请先保存名称与 IP，或关闭详情放弃修改。";
+  if (i.registration?.blocked) return i.registration.blocked;
+  return i.registration?.version ? "" : "无法核对登记，请刷新或检查 Worker 版本。";
+}
+function renderRegistration() {
+  const i = findInstance(infoTarget),
+    field = $("registration-confirm"),
+    version = i?.registration?.version || "",
+    reason = registrationBlocker(i);
+  if (field.dataset.version !== version || reason) field.value = "";
+  field.dataset.version = version;
+  text("registration-id", infoTarget);
+  text("registration-reason", reason);
+  $("registration-fields").hidden = !!reason;
+  $("registration-delete").disabled = !!reason || field.value !== infoTarget;
+}
+async function deleteRegistration() {
+  const id = infoTarget, i = findInstance(id),
+    field = $("registration-confirm"), version = field.dataset.version;
+  if (registrationBlocker(i) || !version || version !== i.registration.version ||
+      field.value !== id || !$("instance-dialog").open || !$("registration-editor").open) {
+    renderRegistration();
+    return;
+  }
+  const confirm_id = field.value;
+  infoBusy = true;
+  $("instance-info-save").disabled = true;
+  renderRegistration();
+  text("registration-result", "正在核对并删除登记…");
+  try {
+    const result = await api("/api/delete-instance-registration", "POST", {id, confirm_id, version});
+    if (!result.deleted || result.id !== id) throw new Error("删除结果未知，请刷新核对。");
+    if (infoTarget === id) $("instance-dialog").close();
+    // An earlier poll may have started before the delete.
+    await refreshing;
+    await refresh();
+    if (currentStatus()) {
+      if (findInstance(id)) notice("该实例已重新上报，请核对机器状态。", true);
+      else notice("已永久删除实例 " + id + " 的 R2 登记。");
+    }
+  } catch (e) {
+    if (infoTarget === id && $("instance-dialog").open) text("registration-result", e.message);
+    else notice(e.message, true);
+  } finally {
+    infoBusy = false;
+    $("instance-info-save").disabled = false;
+    if ($("instance-dialog").open) renderRegistration();
+  }
 }
 async function saveInstanceInfo() {
   const i = findInstance(infoTarget);
@@ -1526,6 +1589,7 @@ async function saveInstanceInfo() {
   } finally {
     infoBusy = false;
     $("instance-info-save").disabled = false;
+    if ($("instance-dialog").open) renderRegistration();
   }
 }
 function backupBytes(value) {
@@ -1831,7 +1895,12 @@ $("edit-selected").onclick = () =>
   selected() && openInstance(selected().id, true);
 $("instance-name").oninput = $("instance-ip").oninput = () => {
   infoDirty = true;
+  renderRegistration();
 };
+$("storage-registration").onclick = () =>
+  selected() && openInstance(selected().id, false, true);
+$("registration-confirm").oninput = renderRegistration;
+$("registration-delete").onclick = deleteRegistration;
 $("instance-info-save").onclick = saveInstanceInfo;
 $("backup-details").onclick = openBackup;
 $("action-confirm").oninput = () => {

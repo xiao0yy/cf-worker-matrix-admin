@@ -819,6 +819,16 @@ test("failed preflight exposes its stage and literal error, and opens the target
   assert.match(c.document.getElementById("task-history").textContent, /insufficient disk space/);
 });
 
+test("a lock conflict in switch history does not suggest a preflight for upgrades", async () => {
+  const state = fixture(), error = "operation already running: /opt/matrix/agent/operation.lock: resource temporarily unavailable";
+  state.instances[1].agent.preflight = {ready: false};
+  const {c,card} = await switchBrowser(state, [preflightTask("FAILED",error)]);
+  card.querySelector('[data-focus-key="node-b-tasks"]').onclick();
+  const history = c.document.getElementById("task-history");
+  assert.match(history.textContent,/升级运行程序无需切换预检/);
+  assert.equal(history.querySelector(".task-error").textContent,error);
+});
+
 test("running preflight shows progress without offering a duplicate preflight", async () => {
   const state = fixture();
   state.instances[1].agent.preflight = { ready: false };
@@ -1042,4 +1052,172 @@ test("large plan review survives refresh and offers apply only for a matching li
   await open();
   assert.match(get("storage-review-status").textContent, /不匹配/);
   assert.equal(get("storage-review-actions").querySelector("button"), null);
+});
+
+async function versionsBrowser() {
+  const data = fixture(), sent = [];
+  for (const i of data.instances) {
+    i.agent.management_protocol = 1;
+    i.agent.software.version = "0.4.4";
+    i.agent.actions = ["upgrade-runtime", "resume-local", "fence-local", "preflight"];
+    i.report.blocked = !i.report.serving;
+    delete i.agent.preflight;
+  }
+  const c = browser(async (path, options) => {
+    if (path === "/api/releases") return Response.json({releases:[
+      {version:"0.4.5", manifest_sha256:"b".repeat(64)},
+      {version:"0.4.4", manifest_sha256:"a".repeat(64)},
+    ]});
+    if (path === "/api/command") {
+      sent.push(JSON.parse(options.body));
+      return Response.json({submitted:true});
+    }
+    return Response.json(path === "/api/status" ? data : {points:[],tasks:[]});
+  });
+  vm.runInContext(readFileSync(new URL("../web/management.js", import.meta.url),"utf8"), c);
+  setSnapshot(c,data);
+  evaluate(c,'window.Management.selectTab("updates")');
+  await new Promise(r=>setImmediate(r));
+  return {c, data, sent, get:id=>c.document.getElementById(id)};
+}
+
+test("online upgrade provides explicit stop, install and resume in the same panel without preflight", async () => {
+  const {c, data, sent, get} = await versionsBrowser();
+  const owner = data.instances[0];
+  assert.equal(get("panel-updates").querySelector('[data-maint-action="preflight"]'),null);
+  assert.equal(get("runtime-stop").hidden,false);
+  assert.equal(get("runtime-upgrade").hidden,true);
+  assert.match(get("runtime-state").textContent,/中断业务/);
+  get("runtime-stop").onclick();
+  assert.equal(get("action-dialog").open,true);
+  assert.match(get("action-target").textContent,/node-a/);
+  assert.deepEqual(sent,[]);
+  get("action-confirm").value="确认";
+  await get("action-submit").onclick();
+  assert.equal(sent[0].action,"fence-local");
+  Object.assign(owner.report,{serving:false,blocked:true});
+  setSnapshot(c,data);
+  assert.equal(get("runtime-stop").hidden,true);
+  assert.equal(get("runtime-upgrade").disabled,false);
+  assert.match(get("runtime-upgrade").textContent,/0\.4\.5/);
+  const submit = get("runtime-upgrade").onclick();
+  assert.match(get("confirm-title").textContent,/0\.4\.5/);
+  assert.equal(sent.length,1);
+  get("confirm-accept").onclick();
+  await submit;
+  assert.equal(sent[1].action,"upgrade-runtime");
+  assert.deepEqual(sent[1].parameters,{version:"0.4.5", manifest_sha256:"b".repeat(64)});
+  assert.equal(get("panel-updates").hidden,false);
+  owner.agent.software.version="0.4.5";
+  setSnapshot(c,data);
+  assert.equal(get("runtime-upgrade").hidden,true);
+  assert.equal(get("runtime-resume").hidden,false);
+  assert.equal(sent.length,2);
+  get("runtime-resume").onclick();
+  get("action-confirm").value="确认";
+  await get("action-submit").onclick();
+  assert.equal(sent[2].action,"resume-local");
+  assert.ok(sent.every(x=>x.target==="node-a"));
+});
+
+test("standby never offers resume, and interrupted upgrades require the same version",async()=>{
+  const {c, data, get, sent} = await versionsBrowser();
+  get("target").value="node-b";
+  get("target").onchange();
+  assert.equal(get("runtime-stop").hidden,true);
+  assert.equal(get("runtime-resume").hidden,true);
+  assert.equal(get("runtime-upgrade").disabled,false);
+  get("target").value="node-a";
+  const owner = data.instances[0];
+  Object.assign(owner.report,{serving:false,blocked:true});
+  owner.agent.update={runtime:{version:"0.4.4"}};
+  setSnapshot(c,data);
+  assert.match(get("runtime-guide").textContent,/0\.4\.4/);
+  assert.equal(get("runtime-resume").hidden,true);
+  assert.equal(get("runtime-upgrade").disabled,true);
+  get("runtime-release").value="0.4.4";
+  get("runtime-release").onchange();
+  assert.equal(get("runtime-upgrade").disabled,false);
+  assert.equal(get("runtime-resume").hidden,true);
+  owner.agent.active_tasks=[{action:"upgrade-runtime",stage:"install-runtime"}];
+  setSnapshot(c,data);
+  assert.match(get("runtime-guide").textContent,/安装运行程序/);
+  assert.equal(get("runtime-upgrade").disabled,true);
+  assert.deepEqual(sent,[]);
+});
+
+test("an operation starting during stop confirmation blocks the stale action",async()=>{
+  const {c,data,get,sent}=await versionsBrowser();
+  get("runtime-stop").onclick();
+  get("action-confirm").value="确认";
+  data.instances[0].agent.active_tasks=[{action:"backup-now"}];
+  setSnapshot(c,data);
+  await get("action-submit").onclick();
+  assert.match(get("action-error").textContent,/状态已变化/);
+  assert.equal(get("runtime-stop").hidden,true);
+  assert.deepEqual(sent,[]);
+});
+
+test("permanent registration removal requires the exact reviewed ID, refreshes the fleet and sends no VPS command",async()=>{
+  const data = fixture(), sent = [], version = "b".repeat(64);
+  data.instances[0].registration = {blocked:"当前归属实例不能删除登记。"};
+  const retired = data.instances[1];
+  retired.registration={version};
+  retired.agent_fresh=retired.report_fresh=false;
+  const c=browser(async (path,options)=>{
+    if (options.method==="POST") {
+      sent.push([path,JSON.parse(options.body)]);
+      data.instances.pop();
+      return Response.json({deleted:true,id:"node-b"});
+    }
+    return Response.json(data);
+  });
+  const get=id=>c.document.getElementById(id);
+  setSnapshot(c,data);
+  evaluate(c,'openInstance("node-a")');
+  assert.equal(get("registration-fields").hidden,true);
+  assert.match(get("registration-reason").textContent,/当前归属/);
+  get("instance-dialog").close();
+  get("target").value="node-b";
+  get("storage-registration").onclick();
+  assert.equal(get("registration-editor").open,true);
+  assert.equal(get("registration-fields").hidden,false);
+  const field = get("registration-confirm");
+  const remove = get("registration-delete");
+  field.value="node-a";
+  field.oninput();
+  assert.equal(remove.disabled,true);
+  await remove.onclick();
+  assert.deepEqual(sent,[]);
+  field.value="node-b";
+  field.oninput();
+  assert.equal(remove.disabled,false);
+  await remove.onclick();
+  assert.deepEqual(sent,[["/api/delete-instance-registration",{id:"node-b",confirm_id:"node-b",version}]]);
+  assert.equal(get("instance-dialog").open,false);
+  assert.equal(get("instance-count").textContent,"1");
+  assert.equal(get("target").value,"node-a");
+  assert.doesNotMatch(get("instances").textContent,/备用实例/);
+});
+
+test("registration checks discard typed confirmation on concurrent edits or a revived machine",async()=>{
+  const data=fixture(), c=browser(), i=data.instances[1];
+  i.registration={version:"b".repeat(64)};
+  setSnapshot(c,data);
+  evaluate(c,'openInstance("node-b",false,true)');
+  const field = c.document.getElementById("registration-confirm");
+  field.value="node-b";
+  field.oninput();
+  setSnapshot(c,data);
+  assert.equal(field.value,"node-b");
+  i.registration.version="c".repeat(64);
+  setSnapshot(c,data);
+  assert.equal(field.value,"");
+  assert.equal(c.document.getElementById("registration-delete").disabled,true);
+  i.registration={blocked:"最近 90 秒内仍有上报。"};
+  setSnapshot(c,data);
+  assert.equal(c.document.getElementById("registration-fields").hidden,true);
+  data.instances.pop();
+  setSnapshot(c,data);
+  assert.equal(c.document.getElementById("instance-dialog").open,false);
 });
