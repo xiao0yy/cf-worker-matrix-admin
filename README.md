@@ -33,7 +33,7 @@ matrix-admin status
 | [协议](PROTOCOL.md) | R2 控制和命令协议 |
 | [Worker 部署](docs/worker.md) | Cloudflare Git 构建、R2 绑定、Access |
 | [发版](docs/releases.md) | 单一版本来源、GitHub Actions 与附件 |
-| [Telegram 镜像](docs/telegram-image.md) | 上游镜像镜像分发 |
+| [Telegram 镜像](docs/telegram-image.md) | 上游镜像同步与[一键升级](docs/operations.md#升级-telegram-bridge) |
 
 当前支持 Linux amd64、systemd、Docker Compose 插件、nginx auth_request、
 SQLite CLI。支持人工隔离后的强制接管，以及先审阅计划再执行的备份/本地数据清理。

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/xiao0yy/cf-worker-matrix-admin/internal/local"
 	"github.com/xiao0yy/cf-worker-matrix-admin/internal/release"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -19,7 +20,18 @@ type Expected struct {
 	Owner    string `json:"owner"`
 	Phase    string `json:"phase"`
 }
+
+const BridgeRepository = "ghcr.io/xiao0yy/matrix-telegram"
+
+var bridgeVersion = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+
+func ImageDigest(s string) bool {
+	return strings.HasPrefix(s, "sha256:") && local.SHA.MatchString(strings.TrimPrefix(s, "sha256:"))
+}
+
 type Parameters struct {
+	ImageDigest  string   `json:"image_digest,omitempty"`
+	CurrentImage string   `json:"current_image_id,omitempty"`
 	Snapshot     string   `json:"snapshot_id,omitempty"`
 	PointHash    string   `json:"point_sha256,omitempty"`
 	Version      string   `json:"version,omitempty"`
@@ -58,7 +70,7 @@ type Task struct {
 	Result   any     `json:"result,omitempty"`
 }
 
-var Actions = []string{"preflight", "backup-now", "restore-drill", "upgrade-runtime", "refresh-config", "storage-plan", "storage-apply", "cleanup-plan", "cleanup-apply", "health-check", "confirm-delivery", "maintenance-recover", "force-takeover", "rollback-handover", "resume-owner"}
+var Actions = []string{"preflight", "backup-now", "restore-drill", "upgrade-runtime", "upgrade-bridge", "refresh-config", "storage-plan", "storage-apply", "cleanup-plan", "cleanup-apply", "health-check", "confirm-delivery", "maintenance-recover", "force-takeover", "rollback-handover", "resume-owner"}
 
 func IsTask(s string) bool {
 	for _, a := range Actions {
@@ -105,6 +117,11 @@ func (r Request) Validate() error {
 		allowed.Note = p.Note
 	case "backup-now":
 		allowed.Full = p.Full
+	case "upgrade-bridge":
+		if r.Expected.Owner != r.Target || r.Expected.Phase != "ONLINE" || !bridgeVersion.MatchString(p.Version) || !ImageDigest(p.ImageDigest) || !ImageDigest(p.CurrentImage) {
+			return errors.New("bridge upgrade requires the ONLINE owner, exact release, digest and current image ID")
+		}
+		allowed.Version, allowed.ImageDigest, allowed.CurrentImage = p.Version, p.ImageDigest, p.CurrentImage
 	case "upgrade-runtime":
 		if !release.ValidVersion(p.Version) || !local.SHA.MatchString(p.ManifestHash) {
 			return errors.New("upgrade requires a fixed version and manifest checksum")

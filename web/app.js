@@ -40,6 +40,7 @@ Object.assign(
       "backup-now": "立即备份",
       "restore-drill": "恢复演练",
       "upgrade-runtime": "升级运行程序",
+      "upgrade-bridge": "升级 Telegram Bridge",
       "refresh-config": "刷新 nginx 配置",
       "force-takeover": "强制接管",
       "storage-plan": "生成备份清理计划",
@@ -59,7 +60,7 @@ Object.assign(
   ),
 );
 const phaseNames = {
-  MAINTENANCE: "存储维护中",
+  MAINTENANCE: "维护中",
   ONLINE: "在线",
   REQUESTED: "等待源实例响应",
   QUIESCING: "正在停写",
@@ -380,6 +381,7 @@ function renderOverview() {
       (i) => !fresh(i) || !fresh(i, "agent") || instanceError(i),
     ) || [];
   const changing = snapshot && snapshot.control.phase !== "ONLINE";
+  const bridgeUpgrade = snapshot?.control.operation?.mode === "bridge-upgrade";
   $("attention").hidden = !changing && !warnings.length;
   if (!$("attention").hidden) {
     $("attention").replaceChildren(
@@ -387,10 +389,12 @@ function renderOverview() {
         "span",
         "",
         changing
-          ? "交接正在进行，当前阶段：" +
+          ? bridgeUpgrade ? "正在维护 Telegram Bridge，服务暂时停用。请在任务记录中核对进度。" :
+            "交接正在进行，当前阶段：" +
               (phaseNames[snapshot.control.phase] || snapshot.control.phase)
           : `${warnings.length} 台实例需要检查。过期报告不能用来判断实例已停机。`,
       ),
+      bridgeUpgrade ? button("查看升级任务", () => window.Management.openTasks(snapshot.control.owner)) :
       button(changing ? "查看切换" : "查看详情", () =>
         changing ? navigate("switch") : openInstance(warnings[0].id),
       ),

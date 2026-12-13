@@ -1054,7 +1054,7 @@ test("large plan review survives refresh and offers apply only for a matching li
   assert.equal(get("storage-review-actions").querySelector("button"), null);
 });
 
-async function versionsBrowser() {
+async function versionsBrowser(bridgeCatalog = []) {
   const data = fixture(), sent = [];
   for (const i of data.instances) {
     i.agent.management_protocol = 1;
@@ -1064,6 +1064,7 @@ async function versionsBrowser() {
     delete i.agent.preflight;
   }
   const c = browser(async (path, options) => {
+    if (path === "/api/bridge-releases") return Response.json({releases:bridgeCatalog});
     if (path === "/api/releases") return Response.json({releases:[
       {version:"0.4.5", manifest_sha256:"b".repeat(64)},
       {version:"0.4.4", manifest_sha256:"a".repeat(64)},
@@ -1220,4 +1221,67 @@ test("registration checks discard typed confirmation on concurrent edits or a re
   data.instances.pop();
   setSnapshot(c,data);
   assert.equal(c.document.getElementById("instance-dialog").open,false);
+});
+
+const bridgeCatalog = [
+  {version:"v0.2611.0", image_digest:"sha256:"+"b".repeat(64)},
+  {version:"v0.2610.0", image_digest:"sha256:"+"a".repeat(64)},
+];
+async function bridgeBrowser() {
+  const page = await versionsBrowser(bridgeCatalog);
+  const {c, data, get} = page;
+  assert.match(get("bridge-guide").textContent,/先升级.*Matrix Admin/);
+  assert.equal(get("bridge-upgrade").disabled,true);
+  const owner = data.instances[0];
+  owner.agent.actions.push("upgrade-bridge");
+  owner.agent.health = {
+    checked_at:new Date().toISOString(), instance_id:owner.id, epoch:1,
+    checks:{"telegram-bridge":{container_running:true, image_id:"sha256:"+"1".repeat(64),
+      image_digest:bridgeCatalog[1].image_digest}},
+  };
+  setSnapshot(c,data);
+  return page;
+}
+test("one confirmation upgrades the bridge without runtime upgrade, manual fence or handover", async () => {
+  const {get,sent} = await bridgeBrowser();
+  assert.equal(get("bridge-version").textContent,"v0.2610.0");
+  assert.equal(get("bridge-release").options.length,1);
+  assert.equal(get("bridge-release").value,"v0.2611.0");
+  assert.equal(get("bridge-upgrade").disabled,false);
+  const submit=get("bridge-upgrade").onclick();
+  assert.match(get("confirm-title").textContent,/Telegram Bridge.*v0\.2611\.0/);
+  assert.equal(get("confirm-accept").textContent,"确认停机并升级");
+  assert.deepEqual(sent,[]);
+  get("confirm-accept").onclick();
+  await submit;
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].action,"upgrade-bridge");
+  assert.equal(sent[0].target,"node-a");
+  assert.deepEqual(sent[0].parameters,{...bridgeCatalog[0],current_image_id:"sha256:"+"1".repeat(64)});
+  assert.equal(get("panel-tasks").hidden,false);
+});
+test("bridge upgrade rejects stale review and stays disabled during maintenance or at latest",async()=>{
+  const {c,data,get,sent}=await bridgeBrowser();
+  const owner=data.instances[0], health=owner.agent.health;
+  const pending=get("bridge-upgrade").onclick();
+  health.checks["telegram-bridge"].image_id="sha256:"+"3".repeat(64);
+  setSnapshot(c,data);
+  get("confirm-accept").onclick();
+  await pending;
+  assert.deepEqual(sent,[]);
+  health.checked_at=new Date(Date.now()-120000).toISOString();
+  setSnapshot(c,data);
+  assert.equal(get("bridge-upgrade").disabled,true);
+  health.checked_at=new Date().toISOString();
+  health.checks["telegram-bridge"].image_digest=bridgeCatalog[0].image_digest;
+  setSnapshot(c,data);
+  assert.equal(get("bridge-upgrade").disabled,true);
+  assert.match(get("bridge-guide").textContent,/暂无可升级/);
+  health.checks["telegram-bridge"].image_digest=bridgeCatalog[1].image_digest;
+  Object.assign(data.control,{phase:"MAINTENANCE",operation:{mode:"bridge-upgrade",id:"bridge-test"}});
+  owner.agent.active_tasks=[{action:"upgrade-bridge",stage:"bridge-recreate"}];
+  setSnapshot(c,data);
+  assert.equal(get("bridge-upgrade").disabled,true);
+  assert.equal(get("bridge-tasks").hidden,false);
+  assert.match(get("bridge-guide").textContent,/重建桥容器/);
 });

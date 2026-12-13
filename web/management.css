@@ -153,6 +153,18 @@
 #panel-updates h3 {
   margin-bottom: 12px;
 }
+#panel-updates .runtime-heading {
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+}
+#bridge-version {
+  font-size: 21px;
+  overflow-wrap: anywhere;
+}
+#bridge-guide {
+  font-size: 13px;
+}
+#bridge-release,
 #runtime-release {
   flex: 1;
   min-width: 160px;

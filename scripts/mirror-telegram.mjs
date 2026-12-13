@@ -64,13 +64,21 @@ export async function mirrorTelegramImage(options, {run = execute, record = () =
       workflow_repository:repository, copied:false, anonymous_pull_verified:false};
     record(report);
     checked(await run(['login', '--authfile', authFile, '--username', actor, '--password-stdin', 'ghcr.io'], token + '\n'), 'Log in to GHCR');
-    checked(await run(['copy', '--all', '--preserve-digests', '--retry-times', '3',
-      '--src-no-creds', '--dest-authfile', authFile,
-      `docker://${source}`, `docker://${destination}:${tag}`]), 'Copy official image to GHCR');
-    const mirrored = checked(await run(['inspect', '--raw', '--authfile', authFile,
-      `docker://${destination}:${tag}`]), 'Verify GHCR manifest');
+    const inspect = () => run(['inspect', '--raw', '--authfile', authFile, `docker://${destination}:${tag}`]);
+    // A daily run should not rewrite an existing version. Fail closed on
+    // inconclusive reads and never overwrite a mismatched content-addressed tag.
+    const existing = options.scheduled ? await inspect() : null;
+    if (existing && existing.status !== 0 && !/manifest unknown|name unknown|404\b/i.test(asBuffer(existing.stderr).toString()))
+      checked(existing, 'Check existing GHCR manifest');
+    const reuse = existing?.status === 0;
+    if (!reuse) {
+      checked(await run(['copy', '--all', '--preserve-digests', '--retry-times', '3',
+        '--src-no-creds', '--dest-authfile', authFile,
+        `docker://${source}`, `docker://${destination}:${tag}`]), 'Copy official image to GHCR');
+    }
+    const mirrored = checked(reuse ? existing : await inspect(), 'Verify GHCR manifest');
     if (digestOf(mirrored) !== digest) throw new Error('GHCR manifest digest mismatch');
-    report = {...report, copied:true};
+    report = {...report, copied:!reuse, reused:reuse};
     record(report);
     // A newly created GHCR package is normally private. Do not confuse an
     // authenticated verification with the anonymous access recovery requires.
@@ -105,12 +113,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const output = process.env.MIRROR_OUTPUT_DIR;
     if (!output || !output.startsWith('/')) throw new Error('Set MIRROR_OUTPUT_DIR to an absolute output directory');
     mkdirSync(output, {recursive:true, mode:0o700});
-    const report = await mirrorTelegramImage(options, {record:value => writeFileSync(join(output, 'mirror.json'), JSON.stringify(value, null, 2)+'\n')});
+    const report = await mirrorTelegramImage({...options, scheduled:process.env.GITHUB_EVENT_NAME === "schedule"}, {record:value => writeFileSync(join(output, 'mirror.json'), JSON.stringify(value, null, 2)+'\n')});
     const summary = [
       '## Telegram official image mirror',
       `- Source: \`${report.source}\``,
       `- GHCR: \`${report.pull_reference}\``,
-      '- Official manifests and layers copied without rebuilding; all source platforms retained.',
+      report.reused ? '- Existing GHCR manifest matched the official digest. No upload needed.' :
+        '- Official manifests and layers copied without rebuilding; all source platforms retained.',
       `- Anonymous manifest and linux/amd64 config access verified: **${report.anonymous_pull_verified ? 'yes' : 'no — package visibility needs attention'}**`,
       report.next_action || '',
       '- This does not change the running VPS. The official image still needs validation against the existing deployment before adoption.',

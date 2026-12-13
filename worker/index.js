@@ -1,4 +1,4 @@
-import {ManagementError,managementActions,validateParameters,validateManagementTarget,catalog,storagePlan,releases} from './management.js';
+import {ManagementError,managementActions,validateParameters,validateManagementTarget,catalog,storagePlan,releases,bridgeReleases,verifyBridgeRelease} from './management.js';
 import {verifyAccess} from './access.js';
 const encoder = new TextEncoder();
 const actions = new Set(['probe', 'handover-request', 'handover-resume', 'handover-cancel', 'fence-local', 'resume-local', 'source-resume']);
@@ -158,6 +158,7 @@ export async function submit(env,input) {
   }
   if(c.action==='force-takeover'&&instance.agent.handover_receipt_schema!==2)throw new Fault(409,'接管目标需先升级到支持增量交接与恢复续传的版本；不要求离线源实例升级');
   validateManagementTarget(c,state,instance);
+  if(c.action==="upgrade-bridge")await verifyBridgeRelease(c,instance);
   if(c.action==='handover-request'&&(!instance.agent?.preflight?.ready||instance.agent.preflight.handover_receipt_schema!==2||instance.agent.preflight.epoch!==state.epoch||!isFresh(instance.agent.preflight,'checked_at',600)))throw new Fault(409,'先对目标实例执行切换预检，预检有效期 10 分钟');
   const slotKey=base+'commands/'+c.target+'/pending.json',slot=await jsonObject(env.CONTROL,slotKey);
   if(slot){
@@ -224,6 +225,7 @@ export default {async fetch(request,env){
     if(request.method==='GET'&&url.pathname==='/api/status')result=await status(env);
     else if(request.method==='GET'&&url.pathname==='/api/catalog')result=await catalog(env,{prefix,allObjects},Number(url.searchParams.get("offset")||0));
     else if(request.method==='GET'&&url.pathname==='/api/storage-plan')result=await storagePlan(env,prefix(env),url.searchParams);
+    else if(request.method==='GET'&&url.pathname==='/api/bridge-releases')result=await bridgeReleases();
     else if(request.method==='GET'&&url.pathname==='/api/releases')result=await releases(env,{prefix,jsonObject});
     else if(request.method==='GET'&&url.pathname==='/api/diagnostic')result=await diagnostics(env);
     else if(request.method==='POST'&&url.pathname==='/api/delete-instance-registration')result=await deleteRegistration(env,await body(request));
