@@ -637,40 +637,41 @@
           >
             <div class="version-summary">
               <div>
-                <span class="muted">当前运行版本</span
-                ><strong id="runtime-version">—</strong>
+                <span class="muted">当前运行版本</span>
+                <strong id="runtime-version">—</strong>
               </div>
-              <p>
-                自动发现版本，由你选择安装。备用机升级保持备用；在线机需先停用，升级完成后再显式恢复。
-              </p>
+              <div class="version-picker">
+                <div class="maintenance-toolbar">
+                  <label for="runtime-release">目标版本</label>
+                  <select id="runtime-release">
+                    <option value="">读取版本目录…</option>
+                  </select>
+                  <button id="release-refresh" class="button-quiet">检查版本</button>
+                  <a id="release-notes" class="text-link" target="_blank"
+                     rel="noopener noreferrer" hidden>发布说明</a>
+                </div>
+                <p id="release-message" class="small muted" role="status"></p>
+              </div>
             </div>
-            <div class="maintenance-toolbar">
-              <label for="runtime-release">可安装版本</label
-              ><select id="runtime-release">
-                <option value="">读取版本目录…</option></select
-              ><button id="runtime-upgrade" class="button-primary">
-                安装所选版本</button
-              ><button id="release-refresh" class="button-quiet">
-                检查版本
-              </button>
+            <div class="runtime-step">
+              <div class="maintenance-copy" role="status">
+                <strong id="runtime-state"></strong>
+                <p class="muted" id="runtime-guide"></p>
+              </div>
+              <div class="maintenance-toolbar">
+                <button id="runtime-stop" class="button-secondary" hidden>停用实例</button>
+                <button id="runtime-upgrade" class="button-primary" hidden disabled>安装所选版本</button>
+                <button id="runtime-resume" class="button-secondary" hidden>恢复当前归属实例</button>
+                <button id="runtime-tasks" class="text-button">查看任务记录</button>
+              </div>
             </div>
-            <a
-              id="release-notes"
-              class="text-link"
-              target="_blank"
-              rel="noopener noreferrer"
-              hidden
-              >查看所选版本说明</a
-            >
-            <p id="release-message" class="small muted" role="status"></p>
+            <h3>配置与业务检查</h3>
             <div class="maintenance-toolbar">
-              <button data-maint-action="preflight" class="button-secondary">
-                执行切换预检</button
-              ><button
+              <button
                 data-maint-action="refresh-config"
                 class="button-secondary"
               >
-                刷新备用机配置</button
+                刷新 nginx 配置</button
               ><button
                 data-maint-action="health-check"
                 class="button-secondary"
@@ -746,9 +747,13 @@
                 data-maint-action="cleanup-plan"
                 class="button-secondary"
               >
-                生成旧实例清理计划
+                生成旧机本地数据清理计划
               </button>
             </div>
+            <p class="small muted">
+              本地清理需要旧机在线。机器已销毁？
+              <button class="text-button" id="storage-registration">查看所选实例的 R2 登记</button>
+            </p>
             <p class="small muted">
               清理中断后可重试原任务，或校验仓库后结束维护；服务仍保持停用。
             </p>
@@ -994,6 +999,20 @@
         <p class="small muted">只更新识别信息，不修改 DNS 或服务归属。</p>
         <button id="instance-info-save" class="button-primary">保存信息</button>
         <p id="instance-info-result" role="status" class="form-message"></p>
+      </details>
+      <details id="registration-editor">
+        <summary>删除已销毁实例的 R2 登记</summary>
+        <p id="registration-reason" class="small muted" role="status"></p>
+        <div id="registration-fields" hidden>
+          <p>永久删除这台机器的服务报告、轮询报告和手填名称与 IP。保留备份、配置、指令和任务历史。</p>
+          <p>报告过期不能证明机器已销毁。此操作不会停机或撤销访问权限，仍在运行的机器可以重新上报。</p>
+          <label for="registration-confirm">我已在云平台销毁这台机器，输入实例 ID 确认
+            <strong class="mono" id="registration-id"></strong>
+          </label>
+          <input id="registration-confirm" autocomplete="off" spellcheck="false" />
+          <button id="registration-delete" class="button-primary" disabled>永久删除登记</button>
+        </div>
+        <p id="registration-result" class="form-message" role="status"></p>
       </details>
     </dialog>
     <dialog

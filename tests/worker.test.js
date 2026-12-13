@@ -16,8 +16,10 @@ globalThis.fetch=async(url,...rest)=>{
  throw new Error('Unexpected outbound fetch: '+url);
 };
 class MemoryR2 {
-  constructor(){this.objects=new Map();this.writes=[];}
-  async get(key){const value=this.objects.get(key);if(!value)return null;const text=value.text;return {key,size:new TextEncoder().encode(text).length,etag:value.etag,text:async()=>text};}
+  constructor(){this.objects=new Map();this.writes=[];this.deletes=[];}
+  async head(key){return this.get(key);}
+  async delete(keys){for(const key of [keys].flat()){this.deletes.push(key);this.objects.delete(key);}}
+  async get(key){const value=this.objects.get(key);if(!value)return null;const text=value.text;return {key,size:new TextEncoder().encode(text).length,etag:value.etag,uploaded:value.uploaded,version:value.version,text:async()=>text};}
   async put(key,text,options={}){const etag=await sha256(text),condition=options.onlyIf,old=this.objects.get(key);
     if(condition instanceof Headers){if(condition.get('If-None-Match')==='*'&&old)return null;}
     else if(condition?.etagMatches&&old?.etag!==condition.etagMatches)return null;
@@ -75,7 +77,7 @@ test('diagnostic excludes Access assertion and reads no backup credentials',asyn
 
 test('forged identity header and old bearer token cannot access any API',async()=>{
  const {env,CONTROL}=await fixture();CONTROL.get=()=>{throw Error('must not read R2');};
- for(const path of ['/api/status','/api/diagnostic','/api/command','/api/dns','/api/abandon-expired','/api/instance-info']){
+ for(const path of ['/api/status','/api/diagnostic','/api/command','/api/dns','/api/abandon-expired','/api/instance-info','/api/delete-instance-registration']){
   const r=await worker.fetch(new Request('https://admin.example'+path,{headers:{'Cf-Access-Authenticated-User-Email':'admin@example.com',Authorization:'Bearer '+'x'.repeat(64)}}),env);assert.equal(r.status,401);
  }assert.equal(CONTROL.writes.length,0);
 });
@@ -258,4 +260,124 @@ test('large retention tasks support legacy and new review copies with verified h
   const applied = (await result.json()).tasks.find((t) => t.request.id === "apply");
   assert.equal(applied.result.removed_count, 15000);
   assert.equal(applied.result.removed_snapshots, undefined);
+});
+
+const deletePath = '/api/delete-instance-registration';
+async function registrationFixture() {
+  const f = await fixture(), {env, CONTROL} = f;
+  const set = async (key, patch) => CONTROL.set(root+key, {...await CONTROL.value(root+key), ...patch});
+  for (const key of ['instances/B.json','agents/B.json'])
+    await set(key,{reported_at:'2020-01-01T00:00:00Z'});
+  await set('instance-info/B.json',{schema:1,instance_id:'B',name:'retired'});
+  const status = async () => (await worker.fetch(request(env,'/api/status'),env)).json();
+  const review = async () => (await status()).instances[0]?.registration;
+  const {version} = await review();
+  const remove = (override={}) => worker.fetch(request(env,deletePath,'POST',{id:'B',confirm_id:'B',version,...override}),env);
+  CONTROL.writes=[];
+  return {...f, set, status, review, version, remove};
+}
+
+test('destroyed instance deletion only removes the three registration keys and leaves history intact',async()=>{
+  const {CONTROL,env,command,set,remove,review,status} = await registrationFixture();
+  await set('commands/B/pending.json',command);
+  await finish(env, command);
+  for (const key of ['commands/B/requests/cmd-one.json','tasks/B/task.json','recovery/v2/points/old.json',
+    'instance-info/B2.json','agents/B2.json','audit/previous.json','config/B.json'])
+    await set(key,{keep:true});
+  const {version} = await review();
+  const before = new Map(CONTROL.objects);
+  CONTROL.writes=[];
+  const response = await remove({version});
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{deleted:true,id:'B'});
+  assert.deepEqual(CONTROL.deletes.sort(),['agents/B.json','instance-info/B.json','instances/B.json'].map(key=>root+key));
+  assert.equal(CONTROL.writes.length,1);
+  assert.match(CONTROL.writes[0],/^cluster\/test\/audit\/registration-/);
+  for(const [key,value] of before)
+    assert.deepEqual(CONTROL.objects.get(key), CONTROL.deletes.includes(key)?undefined:value,key);
+  assert.deepEqual((await status()).instances,[]);
+  assert.equal((await remove({version})).status,409);
+});
+
+test('deletion validates exact ID, scope, Access and confirmation before writing',async()=>{
+  const {env,CONTROL,remove} = await registrationFixture();
+  for (const invalid of [{confirm_id:'b'},{confirm_id:undefined},{id:'../B',confirm_id:'../B'},
+      {key:root+'control.json'},{version:null},{force:true}])
+    assert.equal((await remove(invalid)).status,400);
+  assert.equal((await worker.fetch(request(env,deletePath,'POST',{}, {Origin:'https://other.example'}),env)).status,403);
+  assert.equal((await worker.fetch(new Request('https://admin.example'+deletePath,{method:'POST'}),env)).status,401);
+  assert.deepEqual(CONTROL.writes,[]);
+  assert.deepEqual(CONTROL.deletes,[]);
+});
+
+test('owner, handover, active work, live or inconsistent observations cannot be deleted',async()=>{
+  for (const [key,patch] of [
+    ['control.json',{owner:'B'}],['control.json',{operation:{target:'B'}}],
+    ['control.json',{phase:'MAINTENANCE'}],['instances/B.json',{reported_at:new Date().toISOString()}],
+    ['agents/B.json',{reported_at:new Date().toISOString()}],['agents/B.json',{reported_at:'2099-01-01'}],
+    ['instances/B.json',{reported_at:'invalid'}],['instances/B.json',{instance_id:'C'}],
+    ['agents/B.json',{cluster_id:'other'}],['instance-info/B.json',{instance_id:'A'}],
+    ['agents/B.json',{active_tasks:[{state:'RUNNING'}]}],['agents/B.json',{update:{}}],
+    ['commands/B/pending.json',{id:'unclaimed',expires_at:'2020-01-01'}],
+  ]) {
+    const {CONTROL,set,review,remove} = await registrationFixture();
+    await set(key,patch);
+    const registration = await review();
+    assert.ok(registration.blocked,JSON.stringify(patch));
+    assert.equal(registration.version,undefined);
+    assert.equal((await remove()).status,409);
+    assert.deepEqual(CONTROL.deletes,[]);
+  }
+});
+
+test('changes after confirmation invalidate deletion including writes during audit',async()=>{
+  for (const [key,patch] of [['control.json',{revision:4}],['instance-info/B.json',{name:'new'}],
+      ['agents/B.json',{reported_at:'2021-01-01'}],['instances/B.json',{bound_epoch:9}]]) {
+    const {CONTROL,set,remove} = await registrationFixture();
+    await set(key,patch);
+    assert.equal((await remove()).status,409);
+    assert.deepEqual(CONTROL.deletes,[]);
+  }
+  const {CONTROL,set,remove,review} = await registrationFixture();
+  const put = CONTROL.put.bind(CONTROL);
+  CONTROL.put = async (key,...args) => {
+    const result = await put(key,...args);
+    if (key.startsWith(root+'audit/')) await set('agents/B.json',{reported_at:new Date().toISOString()});
+    return result;
+  };
+  assert.equal((await remove()).status,409);
+  assert.deepEqual(CONTROL.deletes,[]);
+  CONTROL.objects.get(root+'instances/B.json').uploaded = new Date();
+  CONTROL.objects.delete(root+'agents/B.json');
+  assert.match((await review()).blocked,/90 秒/);
+});
+
+test('registration deletion refuses inconsistent receipts and reports failed storage as unconfirmed', async()=>{
+  const {env,CONTROL,set,command,review,remove} = await registrationFixture();
+  await set('commands/B/pending.json',command);
+  await finish(env,command);
+  await set('commands/B/results/cmd-one.json',{command_sha256:"bad"});
+  assert.match((await review()).blocked,/回执/);
+  assert.equal((await remove()).status,409);
+  assert.deepEqual(CONTROL.deletes,[]);
+  await finish(env,command);
+  const {version} = await review();
+  CONTROL.delete = async()=>{ throw new Error("unavailable"); };
+  const response = await remove({version});
+  assert.equal(response.status,503);
+  assert.match((await response.json()).error,/无法确认登记/);
+});
+
+test('controller-only registration is removable and renewed reports are never reported as deleted',async()=>{
+  const {CONTROL,set,remove,review} = await registrationFixture();
+  for (const key of ['agents/B.json','instance-info/B.json']) CONTROL.objects.delete(root+key);
+  const {version} = await review();
+  assert.ok(version);
+  const del = CONTROL.delete.bind(CONTROL);
+  CONTROL.delete = async keys => {
+    await del(keys);
+    await set('instances/B.json',{schema:1,instance_id:'B',cluster_id:'test',reported_at:new Date().toISOString()});
+  };
+  assert.equal((await remove({version})).status,409);
+  assert.match((await review()).blocked,/90 秒/);
 });

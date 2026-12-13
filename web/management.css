@@ -123,10 +123,35 @@
   font-family: "Matrix Admin Display", sans-serif;
   font-size: 26px;
 }
-.version-summary p {
-  max-width: 60ch;
+.version-picker {
+  flex: 1;
+  min-width: 0;
+}
+.version-picker .maintenance-toolbar {
+  margin-bottom: 6px;
+}
+.runtime-step {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 18px 20px;
+  background: var(--canvas);
+  border-radius: 10px;
+  margin-bottom: 26px;
+}
+.runtime-step .maintenance-copy {
+  flex-basis: 280px;
+  overflow-wrap: anywhere;
+}
+.runtime-step .maintenance-toolbar {
   margin: 0;
-  color: var(--muted);
+}
+#runtime-guide {
+  font-size: 13px;
+}
+#panel-updates h3 {
+  margin-bottom: 12px;
 }
 #runtime-release {
   flex: 1;
@@ -200,6 +225,12 @@
   .version-summary {
     gap: 16px;
     flex-direction: column;
+  }
+  .version-picker {
+    width: 100%;
+  }
+  .runtime-step {
+    padding: 16px;
   }
   .maintenance-row {
     gap: 12px;

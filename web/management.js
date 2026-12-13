@@ -48,7 +48,61 @@ window.Management = (() => {
     "resume-owner-and-wait-health": "恢复当前实例并等待健康检查",
   };
   const node = (tag, cls, value) => element(tag, cls, value);
-  function blocker(i, action) {
+  function runtimeStep(i, version) {
+    const pause = (guide) => ({title: "暂不能安装", guide});
+    const reason = commandBlocker(i);
+    if (reason) return pause(reason);
+    const c = snapshot.control, owner = c.owner === i.id;
+    if (c.phase !== "ONLINE") return pause("请等待当前切换或存储维护结束。");
+    if (owner && i.report.bound_epoch !== c.epoch)
+      return pause("实例数据代数与当前归属不一致，请先核对。");
+    const active = i.agent.active_tasks?.[0];
+    if (active)
+      return {
+        title: actions[active.action]?.[0] || "维护任务执行中",
+        guide: (stages[active.stage] || "正在执行") + "，请等待任务结束。",
+      };
+    if (i.result?.state === "APPLIED" &&
+        ["fence-local", "upgrade-runtime", "resume-local"].includes(i.pending?.action) &&
+        Math.min(Date.parse(i.agent.reported_at), Date.parse(i.report.reported_at)) <= Date.parse(i.result.at))
+      return pause("指令已接收，请等待实例重新上报版本和服务状态。");
+    const stopped = i.report.blocked === true && i.report.serving === false,
+      update = i.agent.update, retry = update?.runtime?.version,
+      resume = owner && stopped && !update && i.agent.actions?.includes("resume-local");
+    if (i.agent.management_protocol !== 1 || !i.agent.actions?.includes("upgrade-runtime"))
+      return {...pause("此实例不支持远程安装，请先在机器上升级运行程序。"), resume};
+    if (update && (!retry || retry !== version))
+      return pause(retry ? "上次升级未完成，请选择 v" + retry + " 继续安装。" : "上次升级未完成，请先检查任务记录。");
+    if (!version)
+      return {title: "尚未选择目标版本", guide: "请检查可安装版本。", resume};
+    if (!update && i.agent.software?.version === version)
+      return {
+        title: "已安装所选版本",
+        guide: resume ? "实例仍处于停用状态。确认任务完成后，恢复服务并检查业务状态。" :
+          owner ? "当前实例无需重复安装。" : "备用机无需恢复服务。",
+        resume,
+      };
+    if (!stopped) {
+      if (!owner || !i.report.serving || !i.agent.actions?.includes("fence-local"))
+        return pause("请先确认实例已停用，等待入口关闭并上报停用状态。");
+      return {
+        title: "正在服务，升级会中断业务",
+        guide: "停用实例后安装 v" + version + "，完成后手动恢复服务。服务归属保持不变。",
+        stop: true,
+      };
+    }
+    return {
+      title: update ? "继续上次安装" : owner ? "已停用，可以安装" : "备用机可以直接安装",
+      guide: owner ? "安装完成后，在这里恢复当前归属实例。安装期间请保持停用。" :
+        "升级后保持备用，无需切换或恢复服务。",
+      install: true, resume,
+    };
+  }
+  function blocker(i, action, parameters = {}) {
+    if (action === "upgrade-runtime") {
+      const step = runtimeStep(i, parameters.version);
+      return step.install ? "" : step.guide;
+    }
     const common = commandBlocker(i);
     if (common) return common;
     if (
@@ -74,8 +128,6 @@ window.Management = (() => {
       (!owner || !i.report.serving || c.phase !== "ONLINE")
     )
       return "此操作需要正在服务的当前实例。";
-    if (action === "upgrade-runtime" && (!stopped || c.phase !== "ONLINE"))
-      return "先停用此实例，并等待当前切换结束，再安装版本。";
     if (action === "refresh-config" && owner && !stopped)
       return "当前服务实例需先停用，才能更新 nginx。";
     if (
@@ -102,7 +154,7 @@ window.Management = (() => {
   }
   async function queue(id, action, parameters = {}, confirm = true) {
     const i = findInstance(id),
-      why = blocker(i, action);
+      why = blocker(i, action, parameters);
     if (why) {
       notice(why, true);
       return;
@@ -112,7 +164,7 @@ window.Management = (() => {
     if (
       confirm &&
       !(await confirmRequest(
-        actions[action]?.[0] || action,
+        action === "upgrade-runtime" ? "安装 v" + parameters.version : actions[action]?.[0] || action,
         `实例：${instanceName(i)}。${description(action)}`,
         "确认提交",
       ))
@@ -120,7 +172,7 @@ window.Management = (() => {
       return;
     if (
       !sameState(expected) ||
-      blocker(findInstance(id), action) ||
+      blocker(findInstance(id), action, parameters) ||
       findInstance(id).report.bound_epoch !== bound
     ) {
       notice("状态已经变化，请刷新后重新确认。", true);
@@ -133,12 +185,13 @@ window.Management = (() => {
     await send(command);
     catalogAt = 0;
     await load(true);
-    if (action !== "force-takeover") selectTab("tasks");
+    if (!["force-takeover", "upgrade-runtime"].includes(action)) selectTab("tasks");
   }
   function description(action) {
     return (
       {
         "backup-now": "保存当前数据库，媒体继续使用原 S3。",
+        "refresh-config": "从恢复点刷新 nginx 配置，实例入口需保持关闭。",
         "restore-drill": "下载到独立目录，校验数据库；不会启用业务。",
         "upgrade-runtime":
           "安装所选固定版本。实例需保持停用或备用，不会自动接管服务。",
@@ -262,7 +315,7 @@ window.Management = (() => {
       text(
         "release-message",
         releases.length
-          ? "已校验版本清单；选择安装前可查看发布说明。"
+          ? "已校验版本清单，仅在确认后安装。"
           : "尚无支持远程升级的完整版本。旧版本需由 Agent 首次升级。",
       );
       renderVersions();
@@ -295,7 +348,6 @@ window.Management = (() => {
     }
     for (const [id, action] of [
       ["backup-now", "backup-now"],
-      ["runtime-upgrade", "upgrade-runtime"],
       ["storage-plan", "storage-plan"],
       ["delivery-confirm", "confirm-delivery"],
     ]) {
@@ -402,7 +454,13 @@ window.Management = (() => {
             `${stages[t.stage] || t.stage} · ${time(t.updated_at)}`,
           ),
         );
-        if (t.error) copy.append(node("p", "task-error", t.error));
+        if (t.error) {
+          if (String(t.error).includes("operation already running") && String(t.error).includes("operation.lock"))
+            copy.append(node("p", "small muted",
+              "当时有其他操作占用实例，请等它结束后再重试。" +
+              (t.request.action === "preflight" ? "升级运行程序无需切换预检。" : "")));
+          copy.append(node("p", "task-error", t.error));
+        }
         if (t.result) {
           const detail = node("details", "task-detail"),
             summary = node("summary", "", "执行结果");
@@ -454,11 +512,16 @@ window.Management = (() => {
     );
     if (releases.some((r) => r.version === old))
       $("runtime-release").value = old;
-    $("runtime-upgrade").disabled =
-      !!blocker(i, "upgrade-runtime") || !releases.length;
     const release = releases.find(
       (r) => r.version === $("runtime-release").value,
     );
+    const step = runtimeStep(i, release?.version);
+    text("runtime-state", step.title);
+    text("runtime-guide", step.guide);
+    for (const [id, allowed] of [["runtime-stop", step.stop], ["runtime-upgrade", step.install], ["runtime-resume", step.resume]]) {
+      $(id).hidden = $(id).disabled = !allowed;
+    }
+    if (step.install) text("runtime-upgrade", "安装 v" + release.version);
     const notes = $("release-notes");
     notes.hidden = !release;
     if (release)
@@ -468,7 +531,7 @@ window.Management = (() => {
     const h = i?.agent?.health;
     text(
       "business-health",
-      `入口：${i?.report?.serving ? "已开放" : "已关闭"}。Telegram 双向投递：${h?.telegram_delivery === "operator_verified_both_directions" ? "人工验证通过（" + time(h.delivery_verified_at) + "）" : "尚未验证"}。容器运行或 HTTP 检查通过不代表群消息双向正常。`,
+      `入口：${!fresh(i) ? "状态待确认" : i.report.serving ? "已开放" : "已关闭"}。Telegram 双向投递：${fresh(i, "agent") && h?.telegram_delivery === "operator_verified_both_directions" ? "人工验证通过（" + time(h.delivery_verified_at) + "）" : "尚未验证"}。容器运行或 HTTP 检查通过不代表群消息双向正常。`,
     );
   }
   function snapshotList(label, ids, open) {
@@ -760,11 +823,24 @@ window.Management = (() => {
       keep_last: Number($("keep-last").value),
       keep_days: Number($("keep-days").value),
     });
+  function runtimeAction(action, permission) {
+    const version = $("runtime-release").value;
+    const allowed = (i) => selected()?.id === i.id &&
+      version === $("runtime-release").value && runtimeStep(i, version)[permission];
+    if (selected() && allowed(selected())) openAction(action, allowed);
+    else renderVersions();
+  }
+  $("runtime-stop").onclick = () => runtimeAction("fence-local", "stop");
+  $("runtime-resume").onclick = () => runtimeAction("resume-local", "resume");
+  $("runtime-tasks").onclick = () => {
+    selectTab("tasks");
+    $("tab-tasks").focus();
+  };
   $("runtime-release").onchange = renderVersions;
   $("runtime-upgrade").onclick = () => {
     const r = releases.find((r) => r.version === $("runtime-release").value);
     if (r)
-      queue(selected()?.id, "upgrade-runtime", {
+      return queue(selected()?.id, "upgrade-runtime", {
         version: r.version,
         manifest_sha256: r.manifest_sha256,
       });

@@ -11,7 +11,20 @@
 | `cluster/C/commands/I/requests/ID.json` | 授权 Worker | 不可变指令归档，条件创建；同 ID 不同内容拒绝 |
 | `cluster/C/commands/I/pending.json` | 授权 Worker | 每实例一个待处理槽，ETag CAS；已有未完成指令不能覆盖 |
 | `cluster/C/commands/I/results/ID.json` | poller；或过期未认领关闭入口 | 先条件创建 CLAIMED，再由 poller 条件更新最终回执 |
-| `cluster/C/audit/*` | 授权 Worker | DNS 尝试和过期未认领关闭操作的审计 |
+| `cluster/C/audit/*` | 授权 Worker | DNS 变更、关闭过期未认领指令与删除实例登记尝试的审计 |
+
+## 已销毁实例的登记
+
+`GET /api/status` 为每个实例返回 `registration.blocked` 或 `registration.version`。
+`POST /api/delete-instance-registration` 仅接受 `id`、同值的 `confirm_id` 和该 `version`。
+版本摘要绑定集群、实例、权威状态和服务报告、轮询报告、人工信息、指令槽与回执的对象版本。
+仅允许 ONLINE、无交接操作、非当前 owner、报告与 R2 上传时间均超过 90 秒且无未完成任务或升级的实例。
+若存在指令槽，须有身份和哈希匹配的终态回执。
+
+Worker 在写入删除尝试审计后再次核对，按确切键删除已审阅的 `instances/I.json`、
+`agents/I.json` 和 `instance-info/I.json`，并回读确认。R2 批量删除不支持 If-Match，
+检查和删除并非原子操作。必须先在云平台确认机器已销毁，仍在运行的控制器可重新上报。
+不删除 `commands/`、`tasks/`、恢复点、配置或权威状态，不向 VPS 下发指令。
 
 ## 指令
 

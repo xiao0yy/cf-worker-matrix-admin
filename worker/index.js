@@ -15,7 +15,7 @@ async function jsonObject(bucket,key,required=false) {
   if(!object){if(required)throw new Fault(503,`缺少控制对象：${key}`);return null;}
   if(object.size>1024*1024)throw new Fault(502,'控制对象过大');
   let value;try{value=JSON.parse(await object.text());}catch{throw new Fault(502,'控制对象 JSON 无效');}
-  return {value,etag:object.etag};
+  return {value,etag:object.etag,version:object.version,uploaded:object.uploaded};
 }
 async function allObjects(bucket,keyPrefix) {
   const objects=[];let cursor;
@@ -28,19 +28,87 @@ async function authority(env) {
   return state;
 }
 function isFresh(value,field='reported_at',seconds=90) {const age=Date.now()-Date.parse(value?.[field]);return Number.isFinite(age)&&age>=-30000&&age<=seconds*1000;}
-async function readInstance(env,id) {
+async function readInstance(env,id,control) {
   if(!safe(id))throw new Fault(400,'实例 ID 无效');
-  const base=prefix(env), report=await jsonObject(env.CONTROL,base+'instances/'+id+'.json'), agent=await jsonObject(env.CONTROL,base+'agents/'+id+'.json');
-  const info=await jsonObject(env.CONTROL,base+'instance-info/'+id+'.json');
-  const pending=await jsonObject(env.CONTROL,base+'commands/'+id+'/pending.json');
+  const base=prefix(env);
+  const [report,agent,info,pending]=await Promise.all([
+    jsonObject(env.CONTROL,base+'instances/'+id+'.json'),
+    jsonObject(env.CONTROL,base+'agents/'+id+'.json'),
+    jsonObject(env.CONTROL,base+'instance-info/'+id+'.json'),
+    jsonObject(env.CONTROL,base+'commands/'+id+'/pending.json'),
+  ]);
   const result=pending&&safe(pending.value.id)?await jsonObject(env.CONTROL,base+'commands/'+id+'/results/'+pending.value.id+'.json'):null;
-  return {id,info:info?.value??null,info_etag:info?.etag??null,report:report?.value??null,report_fresh:isFresh(report?.value),agent:agent?.value??null,agent_fresh:isFresh(agent?.value),pending:pending?.value??null,result:result?.value??null};
+  const registration=control?await registrationReview(env,control,id,{report,agent,info,pending,result}):undefined;
+  return {id,registration,info:info?.value??null,info_etag:info?.etag??null,report:report?.value??null,report_fresh:isFresh(report?.value),agent:agent?.value??null,agent_fresh:isFresh(agent?.value),pending:pending?.value??null,result:result?.value??null};
 }
 async function status(env) {
   const control=await authority(env), keys=await allObjects(env.CONTROL,prefix(env)+'instances/');
   const ids=keys.filter(x=>x.key.endsWith('.json')).map(x=>x.key.slice((prefix(env)+'instances/').length,-5)).filter(safe);
-  const instances=await Promise.all(ids.map(id=>readInstance(env,id)));
+  const instances=await Promise.all(ids.map(id=>readInstance(env,id,control)));
   return {schema:1,at:new Date().toISOString(),control,instances,capabilities:{mailbox:1,planned_handover:true,force_takeover:true,management_protocol:1,automatic_cleanup:false,dns:!!(env.CF_DNS_TOKEN&&env.CF_ZONE_ID&&env.CF_RECORD_ID&&env.CF_RECORD_NAME)}};
+}
+// Registration is only the controller/poller observations and the display override.
+// Never derive deletion paths from a request, or remove command slots or history.
+async function registrationReview(env,control,id,{report,agent,info,pending,result}) {
+  if (id === control.owner) return {blocked:'当前归属实例不能删除登记。'};
+  if (control.phase !== 'ONLINE' || control.operation || !safe(control.owner))
+    return {blocked:'请等切换或维护结束后再删除登记。'};
+  if (!report) return {blocked:'未找到服务报告，请刷新实例列表。'};
+  for (const record of [report,agent].filter(Boolean)) {
+    const data = record.value;
+    if (data?.schema !== 1 || data.cluster_id !== env.CLUSTER_ID || data.instance_id !== id ||
+        !Number.isFinite(Date.parse(data.reported_at)))
+      return {blocked:'报告的身份或时间无效，请先核对实例。'};
+    // A recently uploaded report from a machine with a slow clock is still live.
+    const cutoff = Date.now() - 90000;
+    if (Date.parse(data.reported_at) >= cutoff || record.uploaded >= cutoff)
+      return {blocked:'最近 90 秒内仍有上报。仅可删除已销毁机器的登记。'};
+  }
+  if (info && (info.value?.schema !== 1 || info.value.instance_id !== id))
+    return {blocked:'实例信息与登记不符，请先核对。'};
+  if (pending && (!terminal.has(result?.value?.state) || result.value.target !== id ||
+      result.value.id !== pending.value.id || result.value.schema !== 1 ||
+      result.value.command_sha256 !== await sha256(JSON.stringify(pending.value))))
+    return {blocked:'存在未结束的指令或回执不匹配，请先核对回执。'};
+  if (agent?.value.active_tasks?.length || agent?.value.update)
+    return {blocked:'上次报告有未完成的维护任务或升级，请先核对。'};
+  // Also bind the confirmation to absent objects. A new poller or an edited
+  // name/IP must invalidate an already open confirmation.
+  const versions = [report,agent,info,pending,result].map(o => o && [o.etag,o.version]);
+  return {version:await sha256(JSON.stringify([env.CLUSTER_ID,id,stableExpected(control),versions]))};
+}
+async function deleteRegistration(env,input) {
+  if (!safe(input?.id) || input.confirm_id !== input.id ||
+      typeof input.version !== 'string' || !/^[a-f0-9]{64}$/.test(input.version) ||
+      Object.keys(input).some(k => !['id','confirm_id','version'].includes(k)))
+    throw new Fault(400,'请核对并输入完整实例 ID');
+  const {id,version} = input, base = prefix(env);
+  async function verify() {
+    const control = await authority(env);
+    const instance = await readInstance(env,id,control);
+    const {registration} = instance;
+    if (registration.blocked || registration.version !== version)
+      throw new Fault(409,registration.blocked || '集群状态或实例登记已变化，请刷新后重新确认。');
+    return instance;
+  }
+  await verify();
+  const attempt = {schema:1,action:'delete-instance-registration',id,version,at:new Date().toISOString()};
+  await putImmutable(env.CONTROL,base+'audit/registration-'+crypto.randomUUID()+'.json',JSON.stringify(attempt));
+  // R2 delete has no If-Match. Re-read after the audit write and limit the
+  // batch to these exact objects. A surviving controller can register again.
+  const {report,agent,info} = await verify();
+  const records = {'instance-info':info, agents:agent, instances:report};
+  const key = dir => base+dir+'/'+id+'.json';
+  const dirs = Object.keys(records);
+  let remaining;
+  try {
+    await env.CONTROL.delete(dirs.filter(dir => records[dir]).map(key));
+    remaining = await Promise.all(dirs.map(dir => env.CONTROL.head(key(dir))));
+  } catch {
+    throw new Fault(503,'无法确认登记是否已全部删除，请刷新并核对 R2 记录。');
+  }
+  if (remaining.some(Boolean)) throw new Fault(409,'仍有登记记录或机器已重新上报，请刷新核对。');
+  return {deleted:true,id};
 }
 async function saveInstanceInfo(env,input) {
   if(!input||!safe(input.id)||!Object.hasOwn(input,'expected_etag')||(input.expected_etag!==null&&typeof input.expected_etag!=='string')||typeof input.name!=='string'||typeof input.public_ip!=='string'||Object.keys(input).some(k=>!['id','name','public_ip','expected_etag'].includes(k)))throw new Fault(400,'实例信息字段无效');
@@ -158,6 +226,7 @@ export default {async fetch(request,env){
     else if(request.method==='GET'&&url.pathname==='/api/storage-plan')result=await storagePlan(env,prefix(env),url.searchParams);
     else if(request.method==='GET'&&url.pathname==='/api/releases')result=await releases(env,{prefix,jsonObject});
     else if(request.method==='GET'&&url.pathname==='/api/diagnostic')result=await diagnostics(env);
+    else if(request.method==='POST'&&url.pathname==='/api/delete-instance-registration')result=await deleteRegistration(env,await body(request));
     else if(request.method==='POST'&&url.pathname==='/api/instance-info')result=await saveInstanceInfo(env,await body(request));
     else if(request.method==='POST'&&url.pathname==='/api/command')result=await submit(env,await body(request));
     else if(request.method==='POST'&&url.pathname==='/api/abandon-expired')result=await abandon(env,await body(request));

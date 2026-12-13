@@ -1313,7 +1313,8 @@ dialog > p {
   margin: 15px 0;
   overflow-wrap: anywhere;
 }
-#identity-editor {
+#identity-editor,
+#registration-editor {
   margin-top: 26px;
   padding-top: 18px;
   border-top: 1px solid var(--line);
@@ -1321,6 +1322,25 @@ dialog > p {
 #identity-editor > summary {
   color: var(--accent);
   font-size: 13px;
+}
+#registration-editor > summary {
+  color: var(--red);
+  font-size: 13px;
+}
+#registration-editor p:not(:empty),
+#registration-editor label {
+  margin: 12px 0;
+  font-size: 13px;
+}
+#registration-id {
+  display: block;
+  overflow-wrap: anywhere;
+}
+#registration-delete {
+  margin-top: 16px;
+}
+#registration-delete:not(:disabled) {
+  background: var(--red);
 }
 #instance-info-save {
   margin-top: 20px;
