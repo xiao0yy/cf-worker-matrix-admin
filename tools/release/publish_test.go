@@ -65,6 +65,9 @@ func fakeGitHub(args []string) int {
 	action := args[1]
 	loaded := local.ReadJSON(statefile, &state) == nil
 	switch action {
+	case "list":
+		fmt.Println("[]")
+		return 0
 	case "view":
 		if !loaded {
 			return 1
@@ -158,7 +161,7 @@ func newPublisherFixture(t *testing.T) publisherFixture {
 	gz.Close()
 	archive := compressed.Bytes()
 	agent := []byte("instructions\n")
-	manifest := []byte("manifest-fixture")
+	manifest := []byte(`{"schema":1,"project":"matrix-admin","version":"0.2.0","commit":"` + strings.Repeat("a", 40) + `","platform":"linux/amd64","runtime":"native-go-v1","control_protocol":1,"mailbox_protocol":1,"recovery_readers":[2]}`)
 	for name, b := range map[string][]byte{"matrix-admin-linux-amd64.tar.gz": archive, "AGENT.md": agent, "manifest.json": manifest, "notes.md": []byte("notes"), "SHA256SUMS": []byte(local.Digest(manifest) + "  manifest.json\n" + local.Digest(agent) + "  AGENT.md\n" + local.Digest(archive) + "  matrix-admin-linux-amd64.tar.gz\n")} {
 		if e = os.WriteFile(filepath.Join(assets, name), b, 0600); e != nil {
 			t.Fatal(e)
@@ -198,7 +201,7 @@ func TestPublisherInterruptedUploadRetriesAndNeverHidesPublishedRelease(t *testi
 	if e := local.ReadJSON(filepath.Join(f.remote, "release.json"), &state); e != nil {
 		t.Fatal(e)
 	}
-	if state.IsDraft || len(state.Assets) != 4 || state.Name != "Matrix Admin v0.2.0" || state.Body != "notes" {
+	if state.IsDraft || len(state.Assets) != 5 || state.Name != "Matrix Admin v0.2.0" || state.Body != "notes" {
 		t.Fatal("not published complete")
 	}
 	if e := f.run(""); e != nil {
@@ -242,7 +245,7 @@ func TestPublisherCompletesPublicReleaseAndRetriesWithoutHidingIt(t *testing.T) 
 	if e := local.ReadJSON(statefile, &state); e != nil {
 		t.Fatal(e)
 	}
-	if state.IsDraft || len(state.Assets) != 4 || state.Name != "Matrix Admin v0.2.0" || state.Body != "notes" {
+	if state.IsDraft || len(state.Assets) != 5 || state.Name != "Matrix Admin v0.2.0" || state.Body != "notes" {
 		t.Fatal("public release was not completed")
 	}
 }
@@ -268,5 +271,48 @@ func TestPublisherChecksAllExistingAssetsBeforeUploadingMissingOnes(t *testing.T
 	}
 	if state.IsDraft || len(state.Assets) != 1 {
 		t.Fatal("release changed before existing assets were validated")
+	}
+}
+
+func TestPublisherRequiresMatchingStaticCatalog(t *testing.T) {
+	f := newPublisherFixture(t)
+	const name = "runtime-catalog.json"
+	if err := f.run(name); err == nil {
+		t.Fatal("ignored catalog upload failure")
+	}
+	var state githubFixture
+	if err := local.ReadJSON(filepath.Join(f.remote, "release.json"), &state); err != nil {
+		t.Fatal(err)
+	}
+	if !state.IsDraft || len(state.Assets) != 4 {
+		t.Fatal("published before verifying catalog")
+	}
+	if err := f.run(""); err != nil {
+		t.Fatal(err)
+	}
+	var catalog struct {
+		Schema   int
+		Releases []struct{ Tag, Manifest, Checksums string }
+	}
+	path := filepath.Join(f.remote, name)
+	if err := local.ReadJSON(path, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	if catalog.Schema != 1 || len(catalog.Releases) != 1 || catalog.Releases[0].Tag != "v0.2.0" {
+		t.Fatal("wrong catalog identity")
+	}
+	for file, contents := range map[string]string{
+		"manifest.json": catalog.Releases[0].Manifest, "SHA256SUMS": catalog.Releases[0].Checksums,
+	} {
+		raw, err := os.ReadFile(filepath.Join(f.assets, file))
+		if err != nil || string(raw) != contents {
+			t.Fatalf("catalog differs from %s", file)
+		}
+	}
+	if err := os.WriteFile(path, []byte("conflict"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.run(""); err == nil {
+		t.Fatal("replaced an existing catalog")
 	}
 }

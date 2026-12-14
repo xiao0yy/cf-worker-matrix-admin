@@ -1,3 +1,6 @@
+import legacyCatalog from "./legacy-releases.json" with {type: "json"};
+import {maxCatalogBytes, readCatalog, releaseRoot, stableTag} from "./runtime-catalog.js";
+
 // Bounded declarative commands shared with internal/management/contract.go.
 export class ManagementError extends Error {
   constructor(status, message) {
@@ -337,10 +340,10 @@ async function digest(text) {
     .map((v) => v.toString(16).padStart(2, "0"))
     .join("");
 }
-async function fetchText(url, max = 128 * 1024, registryHeaders) {
+async function fetchText(url, max, registryHeaders) {
   const r = await fetch(url, {
     headers: {
-      Accept: "application/vnd.github+json",
+      Accept: "application/json",
       "User-Agent": "matrix-admin",
       ...registryHeaders,
     },
@@ -348,7 +351,7 @@ async function fetchText(url, max = 128 * 1024, registryHeaders) {
     redirect: registryHeaders ? "error" : "follow",
     signal: AbortSignal.timeout(10000),
   });
-  if (!r.ok) fail("版本目录暂不可用（GitHub " + r.status + "）", 502);
+  if (!r.ok) fail("读取静态版本目录失败（HTTP " + r.status + "）", 502);
   const reader = r.body.getReader();
   let bytes = 0;
   const parts = [];
@@ -370,74 +373,59 @@ async function fetchText(url, max = 128 * 1024, registryHeaders) {
   }
   return new TextDecoder().decode(buf);
 }
+// GitHub's latest release permalink redirects to a public, stable tag.
+// Inspect the redirect only. Never follow a location supplied by the response.
+async function latestReleaseTag() {
+  const response = await fetch(releaseRoot + "/latest", {
+    method: "HEAD", redirect: "manual", cache: "no-store",
+    headers: {"User-Agent":"matrix-admin"}, signal: AbortSignal.timeout(10000),
+  });
+  const location = response.headers.get("Location") || "";
+  const prefix = releaseRoot + "/tag/";
+  const tag = location.slice(prefix.length);
+  if (![301,302,303,307,308].includes(response.status) ||
+      !location.startsWith(prefix) || !stableTag(tag))
+    fail("无法确定最新正式版（GitHub Releases 跳转 HTTP " + response.status + "）", 502);
+  return tag;
+}
+
+async function staticReleases() {
+  const tag = await latestReleaseTag();
+  // Releases predating the standalone catalog are immutable. Use the
+  // verified snapshot only for a matching live tag, never on network errors.
+  const index = legacyCatalog.releases.findIndex(r => r.tag === tag);
+  const raw = index < 0
+    ? await fetchText(releaseRoot + "/download/" + tag + "/runtime-catalog.json", maxCatalogBytes)
+    : null;
+  try {
+    const catalog = raw === null
+      ? {schema: legacyCatalog.schema, releases: legacyCatalog.releases.slice(index)}
+      : JSON.parse(raw);
+    return await readCatalog(catalog, tag);
+  } catch {
+    fail("静态版本目录校验失败，未更新缓存。", 502);
+  }
+}
+
 export async function releases(env, helpers, refresh = false) {
   const key = helpers.prefix(env) + "observations/releases.json";
-  // An explicit check must also recover from an unreadable cached object.
   if (!refresh) {
     const cached = await helpers.jsonObject(env.CONTROL, key);
     const age = Date.now() - Date.parse(cached?.value?.checked_at);
-    if (age >= 0 && age < 3600000 && Array.isArray(cached.value.releases))
+    if (age >= 0 && age < 3600000 && cached.value.source === "static-v1" &&
+        Array.isArray(cached.value.releases) && cached.value.releases.length)
       return cached.value;
   }
-  const source =
-    "https://api.github.com/repos/xiao0yy/cf-worker-matrix-admin/releases?per_page=5";
-  const entries = JSON.parse(await fetchText(source, 512 * 1024));
-  if (!Array.isArray(entries)) fail("版本目录格式无效", 502);
-  const available = [];
-  for (const entry of entries) {
-    const v = entry.tag_name?.replace(/^v/, "");
-    if (entry.draft || entry.prerelease || !version(v) || v.includes("-")) continue;
-    const names = new Set(entry.assets?.map((a) => a.name));
-    if (
-      !["manifest.json", "SHA256SUMS", "matrix-admin-linux-amd64.tar.gz"].every(
-        (n) => names.has(n),
-      )
-    )
-      continue;
-    const base =
-      "https://github.com/xiao0yy/cf-worker-matrix-admin/releases/download/v" +
-      v +
-      "/";
-    const [text, sums] = await Promise.all([
-      fetchText(base + "manifest.json"),
-      fetchText(base + "SHA256SUMS"),
-    ]);
-    const expected = sums
-        .split("\n")
-        .find((l) => /^[a-f0-9]{64}  manifest\.json$/.test(l))
-        ?.slice(0, 64),
-      sha = await digest(text);
-    let m;
-    try {
-      m = JSON.parse(text);
-    } catch {
-      continue;
-    }
-    if (
-      sha !== expected ||
-      m.schema !== 1 ||
-      m.project !== "matrix-admin" ||
-      m.version !== v ||
-      m.platform !== "linux/amd64" ||
-      m.runtime !== "native-go-v1" ||
-      m.control_protocol !== 1 ||
-      m.mailbox_protocol !== 1 ||
-      !m.recovery_readers?.includes(2)
-    )
-      continue;
-    available.push({
-      version: v,
-      manifest_sha256: sha,
-      commit: m.commit,
-      published_at: entry.published_at,
-      url:
-        "https://github.com/xiao0yy/cf-worker-matrix-admin/releases/tag/v" + v,
-    });
+  let available;
+  try {
+    available = await staticReleases();
+  } catch (error) {
+    if (error instanceof ManagementError) throw error;
+    fail("读取正式版或静态目录失败，请稍后重试。", 502);
   }
   const value = {
-    checked_at: new Date().toISOString(),
-    releases: available,
-    automatic_install: false,
+    source: "static-v1", checked_at: new Date().toISOString(),
+    releases: available, automatic_install: false,
   };
   await env.CONTROL.put(key, JSON.stringify(value), {
     httpMetadata: { contentType: "application/json", cacheControl: "no-store" },

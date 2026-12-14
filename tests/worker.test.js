@@ -185,53 +185,106 @@ test('new catalog and release endpoints require Access before any storage reads'
  const f=await fixture();f.CONTROL.get=()=>{throw Error('must not read R2');};
  for(const path of ['/api/catalog','/api/storage-plan','/api/releases','/api/releases?refresh=1'])assert.equal((await worker.fetch(new Request('https://admin.example'+path),f.env)).status,401);
 });
-test('release discovery checks manifest hash and reports explicit installation only',async()=>{
- const f=await fixture(),original=globalThis.fetch;
- const manifest={schema:1,project:'matrix-admin',version:'0.3.0',platform:'linux/amd64',runtime:'native-go-v1',control_protocol:1,mailbox_protocol:1,recovery_readers:[2],commit:'a'.repeat(40)};
- const text=JSON.stringify(manifest),hash=await sha256(text);let calls=0;
- globalThis.fetch=async url=>{const u=String(url);if(u.includes('/cdn-cgi/'))return original(url);calls++;
- if(u.includes('/repos/'))return Response.json([{tag_name:'v0.3.0',assets:['manifest.json','SHA256SUMS','matrix-admin-linux-amd64.tar.gz'].map(name=>({name})),published_at:new Date().toISOString()}]);
- if(u.endsWith('/manifest.json'))return new Response(text);if(u.endsWith('/SHA256SUMS'))return new Response(hash+'  manifest.json\n');throw Error('Unexpected URL');};
- try{const a=await worker.fetch(request(f.env,'/api/releases'),f.env);assert.equal(a.status,200);const v=await a.json();assert.equal(v.automatic_install,false);assert.equal(v.releases[0].manifest_sha256,hash);await worker.fetch(request(f.env,'/api/releases'),f.env);assert.equal(calls,3);assert(f.CONTROL.writes.every(k=>k===root+'observations/releases.json'));}finally{globalThis.fetch=original;}
+const releaseBase = 'https://github.com/xiao0yy/cf-worker-matrix-admin/releases';
+function releasesFixture(t, handler) {
+  const fetchAccess = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetchAccess; });
+  const calls = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('/cdn-cgi/')) return fetchAccess(url, opts);
+    calls.push([url,opts.method || 'GET']);
+    assert.equal(new URL(url).hostname,'github.com');
+    assert.equal(opts.headers.Authorization,undefined);
+    assert.equal(opts.cache,'no-store');
+    if (url === releaseBase+'/latest') assert.equal(opts.redirect,'manual');
+    return handler(url,opts);
+  };
+  return calls;
+}
+async function releaseEntry(v, overrides = {}) {
+  const manifest=JSON.stringify({schema:1,project:'matrix-admin',version:v,platform:'linux/amd64',
+    runtime:'native-go-v1',control_protocol:1,mailbox_protocol:1,recovery_readers:[2],commit:'a'.repeat(40),...overrides});
+  const checksums=await sha256(manifest)+'  manifest.json\n'+'d'.repeat(64)+'  matrix-admin-linux-amd64.tar.gz\n';
+  return {tag:'v'+v,manifest,checksums};
+}
+
+test('legacy releases use only the public latest redirect and bypass the previous API cache',async t=>{
+  const {env,CONTROL}=await fixture(), key=root+'observations/releases.json';
+  await CONTROL.set(key,{checked_at:new Date().toISOString(),releases:[{version:'0.4.4'}]});
+  CONTROL.writes=[];
+  const calls=releasesFixture(t,()=>Response.redirect(releaseBase+'/tag/v0.4.6'));
+  const get=()=>worker.fetch(request(env,'/api/releases'),env);
+  const first=await get();
+  assert.equal(first.status,200);
+  const result=await first.json();
+  assert.equal(result.automatic_install,false);
+  assert.deepEqual(result.releases.map(r=>r.version),['0.4.6','0.4.5','0.4.4','0.4.2','0.4.1']);
+  assert.equal(result.releases[0].manifest_sha256,'9606d1dcaf3c1ea4c9a5c4150bdc86212a8965d4f1df3825cd5fc5636615aa45');
+  assert.deepEqual(await (await get()).json(),result);
+  assert.deepEqual(calls,[[releaseBase+'/latest','HEAD']]);
+  assert.deepEqual(CONTROL.writes,[key]);
 });
 
-test('manual release check bypasses R2, verifies GitHub and refreshes the shared catalog only on success',async t=>{
+test('manual check reads only the new fixed-tag static catalog and updates R2 after verifying it',async t=>{
   const {env,CONTROL}=await fixture(), path='/api/releases', key=root+'observations/releases.json';
-  const cached={checked_at:new Date().toISOString(),releases:[{version:'0.4.4'}],automatic_install:false};
+  const cached={source:'static-v1',checked_at:new Date().toISOString(),releases:[{version:'0.4.4'}],automatic_install:false};
   await CONTROL.set(key,cached);
   CONTROL.writes=[];
-  const manifest=JSON.stringify({schema:1,project:'matrix-admin',version:'0.4.6',platform:'linux/amd64',
-    runtime:'native-go-v1',control_protocol:1,mailbox_protocol:1,recovery_readers:[2],commit:'a'.repeat(40)});
-  const hash=await sha256(manifest);
-  const previous=globalThis.fetch;
-  t.after(()=>{globalThis.fetch=previous;});
-  let offline=false, calls=0;
-  globalThis.fetch=async (url,opts)=>{
-    if(String(url).includes('/cdn-cgi/')) return previous(url,opts);
-    calls++;
-    assert.equal(opts.cache,'no-store');
-    if (offline) return new Response('',{status:503});
-    if (url.startsWith('https://api.github.com/repos/xiao0yy/cf-worker-matrix-admin/releases?'))
-      return Response.json([{tag_name:'v0.4.6',assets:['manifest.json','SHA256SUMS','matrix-admin-linux-amd64.tar.gz'].map(name=>({name}))}]);
-    if (url.endsWith('/v0.4.6/manifest.json')) return new Response(manifest);
-    if (url.endsWith('/v0.4.6/SHA256SUMS')) return new Response(hash+'  manifest.json\n');
-    throw Error('Unexpected URL');
-  };
+  const latest=await releaseEntry('0.4.10'),older=await releaseEntry('0.4.9');
+  const catalogURL=releaseBase+'/download/v0.4.10/runtime-catalog.json';
+  const calls=releasesFixture(t, url=>url===releaseBase+'/latest'
+    ? Response.redirect(releaseBase+'/tag/v0.4.10') : Response.json({schema:1,releases:[latest,older]}));
   const get=(suffix='')=>worker.fetch(request(env,path+suffix),env);
   assert.deepEqual(await (await get()).json(),cached);
   assert.deepEqual(await (await get('?refresh=0')).json(),cached);
-  assert.equal(calls,0);
+  assert.equal(calls.length,0);
   const fresh=await (await get('?refresh=1')).json();
-  assert.equal(fresh.releases[0].version,'0.4.6');
-  assert.equal(fresh.releases[0].manifest_sha256,hash);
+  assert.deepEqual(fresh.releases.map(r=>r.version),['0.4.10','0.4.9']);
+  assert.equal(fresh.releases[0].manifest_sha256,await sha256(latest.manifest));
   assert.equal(fresh.automatic_install,false);
   assert.deepEqual(await CONTROL.value(key),fresh);
   assert.deepEqual(await (await get()).json(),fresh);
-  assert.equal(calls,3);
-  offline=true;
-  assert.equal((await get('?refresh=1')).status,502);
-  assert.deepEqual(await CONTROL.value(key),fresh);
+  assert.deepEqual(calls,[[releaseBase+'/latest','HEAD'],[catalogURL,'GET']]);
   assert.deepEqual(CONTROL.writes,[key]);
+});
+
+test('a denied or unsafe latest redirect never falls back to old versions or follows untrusted URLs',async t=>{
+  const {env,CONTROL}=await fixture();
+  let response;
+  const calls=releasesFixture(t,()=>response);
+  const cases=[new Response(null,{status:403}),Response.redirect('https://other.example/tag/v0.4.6'),
+    ...['v0.4.6-rc1','v0.4.6?query','v0.4.6/file','latest','v01.2.3'].map(tag=>Response.redirect(releaseBase+'/tag/'+tag))];
+  for (response of cases) {
+    const result=await worker.fetch(request(env,'/api/releases?refresh=1'),env);
+    assert.equal(result.status,502);
+    assert.match((await result.json()).error,/跳转 HTTP/);
+  }
+  assert.equal(calls.length,cases.length);
+  assert(calls.every(([url])=>url===releaseBase+'/latest'));
+  assert.deepEqual(CONTROL.writes,[]);
+});
+
+test('bad catalog, checksum, protocol or tag never replaces the last verified directory',async t=>{
+  const {env,CONTROL}=await fixture(), key=root+'observations/releases.json';
+  const cached={source:'static-v1',checked_at:new Date().toISOString(),releases:[{version:'0.4.6'}]};
+  await CONTROL.set(key,cached);
+  CONTROL.writes=[];
+  const good=await releaseEntry('0.4.7'),older=await releaseEntry('0.4.5');
+  let response;
+  releasesFixture(t,url=>url===releaseBase+'/latest'?Response.redirect(releaseBase+'/tag/v0.4.7'):response);
+  const bad=[[],[older],[good,good],[good,await releaseEntry('0.4.8')],
+    [{...good,manifest:good.manifest+' '}],[{...good,checksums:good.checksums.split('\n')[0]}],
+    [await releaseEntry('0.4.7',{mailbox_protocol:2})],[await releaseEntry('0.4.7',{version:'0.4.6'})],
+    [good,{...older,checksums:''}],[{...good,checksums:good.checksums+good.checksums}]];
+  for (response of [new Response('',{status:403}),new Response('bad json'),new Response('x'.repeat(131073)),
+      ...bad.map(releases=>Response.json({schema:1,releases}))]) {
+    const result=await worker.fetch(request(env,'/api/releases?refresh=1'),env);
+    assert.equal(result.status,502);
+    const {error}=await result.json();
+    if (response.status===403) assert.match(error,/静态版本目录失败.*403/);
+    assert.deepEqual(await CONTROL.value(key),cached);
+    assert.deepEqual(CONTROL.writes,[]);
+  }
 });
 
 test('the Worker rejects runtime downgrades and allows the exact interrupted installation',async()=>{

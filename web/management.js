@@ -104,7 +104,7 @@ window.Management = (() => {
       return {
         title: "暂无可升级版本",
         guide: resume ? "实例仍处于停用状态，确认任务完成后可恢复服务。" :
-          "目录中没有更高版本。点「检查版本」可直接从 GitHub 获取最新目录。",
+          "目录中没有更高版本。点「检查版本」可重新校验最新正式版。",
         resume,
       };
     }
@@ -371,14 +371,14 @@ window.Management = (() => {
     releaseLoading = true;
     releaseError = "";
     renderVersions();
-    text("release-message", force ? "正在从 GitHub 重新获取并校验版本…" : "正在读取版本目录…");
+    text("release-message", force ? "正在检查 GitHub 正式版并校验静态目录…" : "正在读取版本目录…");
     try {
       const result = await api(force ? "/api/releases?refresh=1" : "/api/releases");
       if (!Array.isArray(result.releases)) throw new Error("版本目录格式无效");
       releases = result.releases.sort((a, b) => compareVersions(b.version, a.version));
       releasesCheckedAt = result.checked_at;
       const checked = releasesCheckedAt ? " · " + time(releasesCheckedAt) : "";
-      text("release-message", (force ? "已从 GitHub 重新校验" : "版本目录上次校验") + checked);
+      text("release-message", (force ? "已校验 GitHub 正式版目录" : "版本目录上次校验") + checked);
     } catch (e) {
       releaseError = e.message;
       text("release-message", "版本检查失败，" + releaseError);
