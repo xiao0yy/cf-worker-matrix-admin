@@ -183,7 +183,7 @@ test('catalog excludes retired points and never exposes configuration or reposit
 });
 test('new catalog and release endpoints require Access before any storage reads',async()=>{
  const f=await fixture();f.CONTROL.get=()=>{throw Error('must not read R2');};
- for(const path of ['/api/catalog','/api/storage-plan','/api/releases'])assert.equal((await worker.fetch(new Request('https://admin.example'+path),f.env)).status,401);
+ for(const path of ['/api/catalog','/api/storage-plan','/api/releases','/api/releases?refresh=1'])assert.equal((await worker.fetch(new Request('https://admin.example'+path),f.env)).status,401);
 });
 test('release discovery checks manifest hash and reports explicit installation only',async()=>{
  const f=await fixture(),original=globalThis.fetch;
@@ -193,6 +193,66 @@ test('release discovery checks manifest hash and reports explicit installation o
  if(u.includes('/repos/'))return Response.json([{tag_name:'v0.3.0',assets:['manifest.json','SHA256SUMS','matrix-admin-linux-amd64.tar.gz'].map(name=>({name})),published_at:new Date().toISOString()}]);
  if(u.endsWith('/manifest.json'))return new Response(text);if(u.endsWith('/SHA256SUMS'))return new Response(hash+'  manifest.json\n');throw Error('Unexpected URL');};
  try{const a=await worker.fetch(request(f.env,'/api/releases'),f.env);assert.equal(a.status,200);const v=await a.json();assert.equal(v.automatic_install,false);assert.equal(v.releases[0].manifest_sha256,hash);await worker.fetch(request(f.env,'/api/releases'),f.env);assert.equal(calls,3);assert(f.CONTROL.writes.every(k=>k===root+'observations/releases.json'));}finally{globalThis.fetch=original;}
+});
+
+test('manual release check bypasses R2, verifies GitHub and refreshes the shared catalog only on success',async t=>{
+  const {env,CONTROL}=await fixture(), path='/api/releases', key=root+'observations/releases.json';
+  const cached={checked_at:new Date().toISOString(),releases:[{version:'0.4.4'}],automatic_install:false};
+  await CONTROL.set(key,cached);
+  CONTROL.writes=[];
+  const manifest=JSON.stringify({schema:1,project:'matrix-admin',version:'0.4.6',platform:'linux/amd64',
+    runtime:'native-go-v1',control_protocol:1,mailbox_protocol:1,recovery_readers:[2],commit:'a'.repeat(40)});
+  const hash=await sha256(manifest);
+  const previous=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=previous;});
+  let offline=false, calls=0;
+  globalThis.fetch=async (url,opts)=>{
+    if(String(url).includes('/cdn-cgi/')) return previous(url,opts);
+    calls++;
+    assert.equal(opts.cache,'no-store');
+    if (offline) return new Response('',{status:503});
+    if (url.startsWith('https://api.github.com/repos/xiao0yy/cf-worker-matrix-admin/releases?'))
+      return Response.json([{tag_name:'v0.4.6',assets:['manifest.json','SHA256SUMS','matrix-admin-linux-amd64.tar.gz'].map(name=>({name}))}]);
+    if (url.endsWith('/v0.4.6/manifest.json')) return new Response(manifest);
+    if (url.endsWith('/v0.4.6/SHA256SUMS')) return new Response(hash+'  manifest.json\n');
+    throw Error('Unexpected URL');
+  };
+  const get=(suffix='')=>worker.fetch(request(env,path+suffix),env);
+  assert.deepEqual(await (await get()).json(),cached);
+  assert.deepEqual(await (await get('?refresh=0')).json(),cached);
+  assert.equal(calls,0);
+  const fresh=await (await get('?refresh=1')).json();
+  assert.equal(fresh.releases[0].version,'0.4.6');
+  assert.equal(fresh.releases[0].manifest_sha256,hash);
+  assert.equal(fresh.automatic_install,false);
+  assert.deepEqual(await CONTROL.value(key),fresh);
+  assert.deepEqual(await (await get()).json(),fresh);
+  assert.equal(calls,3);
+  offline=true;
+  assert.equal((await get('?refresh=1')).status,502);
+  assert.deepEqual(await CONTROL.value(key),fresh);
+  assert.deepEqual(CONTROL.writes,[key]);
+});
+
+test('the Worker rejects runtime downgrades and allows the exact interrupted installation',async()=>{
+  for (const [current,target,retry,allowed] of [
+    ['0.4.5','0.4.4',null,false], ['0.4.5','0.4.5',null,false],
+    ['0.4.10','0.4.9',null,false], ['0.4.9','0.4.10',null,true],
+    ['0.4.5','0.4.6','0.4.5',false], ['0.4.5','0.4.5','0.4.5',true],
+    ['0.4.5-rc1','0.4.5',null,true], [undefined,'0.4.6',null,false],
+  ]) {
+    const {env,CONTROL,command}=await managedFixture('upgrade-runtime',{version:target,manifest_sha256:'b'.repeat(64)});
+    const key=root+'agents/B.json',agent=await CONTROL.value(key);
+    agent.software={version:current};
+    if (retry) agent.update={runtime:{version:retry}};
+    await CONTROL.set(key,agent);
+    CONTROL.writes=[];
+    if(allowed) assert.equal((await submit(env,command)).submitted,true);
+    else {
+      await assert.rejects(()=>submit(env,command),err=>err.status===409);
+      assert.deepEqual(CONTROL.writes,[]);
+    }
+  }
 });
 
 test('planned handover requires both readers and current preflight before R2 mutation',async()=>{

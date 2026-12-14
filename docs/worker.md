@@ -82,7 +82,7 @@
 - STARTING 后只能按原 operation 继续目标，不覆盖已可能写入的数据。
 - 强制接管要求固定恢复点、逐个确认隔离旧写者、记录隔离方式并接受数据损失。只由目标执行条件写入取得新 epoch，不根据心跳过期自动抢 owner。旧机不能联系不等于已隔离。
 
-版本检查读取固定 GitHub 仓库的公开 Release，校验附件及 manifest，缓存一小时；仅发现更新，不自动安装。你在 UI 选择具体版本并确认；升级后继续停用，显式恢复。首次从不支持远程任务的旧版升级仍需由 Agent 在该机安装一次。操作步骤与故障处理见 [operations.md](operations.md)。
+`GET /api/releases` 读取固定 GitHub 仓库的公开 Release，校验附件及 manifest，从校验时间起缓存一小时。手动「检查版本」调用受 Access 保护的 `GET /api/releases?refresh=1`，直接重新检查 GitHub 并更新 `observations/releases.json`。请求失败时保留原缓存并在页面提示重试。检查不会停机或安装，用户选定目标版本并确认后才执行安装，完成后需显式恢复。首次从不支持远程任务的旧版升级仍需由 Agent 在该机安装一次。操作步骤与故障处理见 [operations.md](operations.md)。
 
 诊断导出只含集群状态、实例报告、错误摘要与最近指令回执，不读取消息、数据库、配置密钥、Cookie 或原始服务日志。
 

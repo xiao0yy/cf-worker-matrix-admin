@@ -145,6 +145,18 @@ export function validateManagementTarget(c, state, instance) {
     !instance.agent?.actions?.includes(c.action)
   )
     fail("此实例尚未支持该操作，请先升级实例运行程序", 409);
+  if (c.action === "upgrade-runtime") {
+    const current = instance.agent.software?.version, target = c.parameters.version;
+    if (instance.agent.update) {
+      if (target !== instance.agent.update.runtime?.version)
+        fail("上次升级未完成，请继续安装原版本", 409);
+    } else {
+      if (!version(current)) fail("请等待实例上报当前运行版本", 409);
+      const order = target.localeCompare(current.split("-")[0], "en", {numeric:true});
+      if (target.includes("-") || order < 0 || (order === 0 && !current.includes("-")))
+        fail("请选择比当前运行版本更新的正式版", 409);
+    }
+  }
   if (c.action === "upgrade-bridge") {
     const health = instance.agent.health, bridge = health?.checks?.["telegram-bridge"];
     const age = Date.now() - Date.parse(health?.checked_at);
@@ -332,6 +344,7 @@ async function fetchText(url, max = 128 * 1024, registryHeaders) {
       "User-Agent": "matrix-admin",
       ...registryHeaders,
     },
+    cache: "no-store",
     redirect: registryHeaders ? "error" : "follow",
     signal: AbortSignal.timeout(10000),
   });
@@ -357,11 +370,15 @@ async function fetchText(url, max = 128 * 1024, registryHeaders) {
   }
   return new TextDecoder().decode(buf);
 }
-export async function releases(env, helpers) {
-  const key = helpers.prefix(env) + "observations/releases.json",
-    cached = await helpers.jsonObject(env.CONTROL, key);
-  if (cached && Date.now() - Date.parse(cached.value.checked_at) < 3600000)
-    return cached.value;
+export async function releases(env, helpers, refresh = false) {
+  const key = helpers.prefix(env) + "observations/releases.json";
+  // An explicit check must also recover from an unreadable cached object.
+  if (!refresh) {
+    const cached = await helpers.jsonObject(env.CONTROL, key);
+    const age = Date.now() - Date.parse(cached?.value?.checked_at);
+    if (age >= 0 && age < 3600000 && Array.isArray(cached.value.releases))
+      return cached.value;
+  }
   const source =
     "https://api.github.com/repos/xiao0yy/cf-worker-matrix-admin/releases?per_page=5";
   const entries = JSON.parse(await fetchText(source, 512 * 1024));
@@ -369,7 +386,7 @@ export async function releases(env, helpers) {
   const available = [];
   for (const entry of entries) {
     const v = entry.tag_name?.replace(/^v/, "");
-    if (entry.draft || entry.prerelease || !version(v)) continue;
+    if (entry.draft || entry.prerelease || !version(v) || v.includes("-")) continue;
     const names = new Set(entry.assets?.map((a) => a.name));
     if (
       !["manifest.json", "SHA256SUMS", "matrix-admin-linux-amd64.tar.gz"].every(

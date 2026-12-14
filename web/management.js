@@ -5,7 +5,8 @@ window.Management = (() => {
     loading = null,
     loadError = "",
     releases = [],
-    releasesAt = 0,
+    releasesCheckedAt = "",
+    releaseError = "",
     bridgeVersions = [],
     bridgeLoaded = 0,
     bridgeLoading = false,
@@ -61,6 +62,14 @@ window.Management = (() => {
     "resume-owner-and-wait-health": "恢复当前实例并等待健康检查",
   };
   const node = (tag, cls, value) => element(tag, cls, value);
+  const compareVersions = (a, b) => a.localeCompare(b, "en", {numeric:true});
+  function runtimeOptions(i) {
+    const current = i?.agent?.software?.version, retry = i?.agent?.update?.runtime?.version;
+    const installed = /^(\d+\.\d+\.\d+)(?:-[\w.-]+)?$/.exec(current)?.[1];
+    return releases.filter(({version}) =>
+      version === retry || (installed && /^\d+\.\d+\.\d+$/.test(version) &&
+        compareVersions(version, installed) >= 0));
+  }
   function runtimeStep(i, version) {
     const pause = (guide) => ({title: "暂不能安装", guide});
     const reason = commandBlocker(i);
@@ -84,10 +93,23 @@ window.Management = (() => {
       resume = owner && stopped && !update && i.agent.actions?.includes("resume-local");
     if (i.agent.management_protocol !== 1 || !i.agent.actions?.includes("upgrade-runtime"))
       return {...pause("此实例不支持远程安装，请先在机器上升级运行程序。"), resume};
+    if (releaseLoading)
+      return {title: "正在检查版本", guide: "请等待版本清单校验完成。", resume};
+    if (releaseError)
+      return {...pause("请重新检查版本。"), resume};
+    if (!version || !runtimeOptions(i).some(r => r.version === version)) {
+      if (update) return pause("上次安装未完成，请检查原版本和任务记录。");
+      if (!i.agent.software?.version)
+        return {...pause("等待实例上报当前运行版本。"), resume};
+      return {
+        title: "暂无可升级版本",
+        guide: resume ? "实例仍处于停用状态，确认任务完成后可恢复服务。" :
+          "目录中没有更高版本。点「检查版本」可直接从 GitHub 获取最新目录。",
+        resume,
+      };
+    }
     if (update && (!retry || retry !== version))
       return pause(retry ? "上次升级未完成，请选择 v" + retry + " 继续安装。" : "上次升级未完成，请先检查任务记录。");
-    if (!version)
-      return {title: "尚未选择目标版本", guide: "请检查可安装版本。", resume};
     if (!update && i.agent.software?.version === version)
       return {
         title: "已安装所选版本",
@@ -114,7 +136,12 @@ window.Management = (() => {
   function blocker(i, action, parameters = {}) {
     if (action === "upgrade-runtime") {
       const step = runtimeStep(i, parameters.version);
-      return step.install ? "" : step.guide;
+      if (!step.install) return step.guide;
+      if ($("runtime-release").value !== parameters.version ||
+          !releases.some(r => r.version === parameters.version &&
+            r.manifest_sha256 === parameters.manifest_sha256))
+        return "版本清单已变化，请重新确认。";
+      return "";
     }
     const common = commandBlocker(i);
     if (common) return common;
@@ -336,29 +363,28 @@ window.Management = (() => {
     return loading;
   }
   async function loadReleases(force = false) {
-    if (
-      releaseLoading ||
-      !snapshot ||
-      (!force && Date.now() - releasesAt < 3600000)
-    )
+    // Keep the server's original check time. Reading an old R2 result must
+    // not extend its lifetime by another hour in this tab.
+    const age = Date.now() - Date.parse(releasesCheckedAt);
+    if (!snapshot || releaseLoading || (!force && !releaseError && age >= 0 && age < 3600000))
       return;
     releaseLoading = true;
-    text("release-message", "正在检查公开发布的完整版本…");
+    releaseError = "";
+    renderVersions();
+    text("release-message", force ? "正在从 GitHub 重新获取并校验版本…" : "正在读取版本目录…");
     try {
-      const result = await api("/api/releases");
-      releases = result.releases;
-      releasesAt = Date.now();
-      text(
-        "release-message",
-        releases.length
-          ? "已校验版本清单，仅在确认后安装。"
-          : "尚无支持远程升级的完整版本。旧版本需由 Agent 首次升级。",
-      );
-      renderVersions();
+      const result = await api(force ? "/api/releases?refresh=1" : "/api/releases");
+      if (!Array.isArray(result.releases)) throw new Error("版本目录格式无效");
+      releases = result.releases.sort((a, b) => compareVersions(b.version, a.version));
+      releasesCheckedAt = result.checked_at;
+      const checked = releasesCheckedAt ? " · " + time(releasesCheckedAt) : "";
+      text("release-message", (force ? "已从 GitHub 重新校验" : "版本目录上次校验") + checked);
     } catch (e) {
-      text("release-message", e.message + "。已安装版本不受影响。");
+      releaseError = e.message;
+      text("release-message", "版本检查失败，" + releaseError);
     } finally {
       releaseLoading = false;
+      renderVersions(true);
     }
   }
   function taskButton(label, id, action, p) {
@@ -596,29 +622,31 @@ window.Management = (() => {
       (current ? "" : "当前镜像未匹配到版本号，请核对目标版本，避免降级。") +
       "自动试运行和备份，短暂停用 Matrix 和桥，升级完成后恢复服务并再次备份。");
   }
-  function renderVersions() {
-    const i = selected();
+  function renderVersions(resetSelection = false) {
+    const i = selected(), current = i?.agent?.software?.version;
     renderBridge(i);
-    text("runtime-version", i?.agent?.software?.version || "尚未上报");
-    const old = $("runtime-release").value;
-    $("runtime-release").replaceChildren(
-      ...(releases.length
-        ? releases.map((r) => {
-            const o = node(
-              "option",
-              "",
-              `v${r.version}${r.version === i?.agent?.software?.version ? " · 已安装" : ""}`,
-            );
-            o.value = r.version;
-            return o;
-          })
-        : [node("option", "", "暂无可安装版本")]),
-    );
-    if (releases.some((r) => r.version === old))
-      $("runtime-release").value = old;
-    const release = releases.find(
-      (r) => r.version === $("runtime-release").value,
-    );
+    text("runtime-version", current || "尚未上报");
+    const picker = $("runtime-release"), old = picker.value, options = runtimeOptions(i);
+    const sameInstance = picker.dataset.instance === i?.id;
+    picker.dataset.instance = i?.id || "";
+    picker.replaceChildren(...options.map(({version}) => {
+      const suffix = version === i?.agent?.update?.runtime?.version ? " · 继续安装" :
+        version === current ? " · 已安装" : "";
+      const option = node("option", "", "v" + version + suffix);
+      option.value = version;
+      return option;
+    }));
+    if (!options.length) {
+      const empty = node("option", "", releaseLoading ? "检查中…" :
+        releaseError ? "检查失败" : "暂无可升级版本");
+      empty.value = "";
+      picker.append(empty);
+    } else if (!resetSelection && sameInstance && options.some(r => r.version === old)) {
+      picker.value = old;
+    }
+    picker.disabled = releaseLoading || !!releaseError || !options.length;
+    $("release-refresh").disabled = releaseLoading;
+    const release = options.find(r => r.version === picker.value);
     const step = runtimeStep(i, release?.version);
     text("runtime-state", step.title);
     text("runtime-guide", step.guide);
@@ -945,7 +973,7 @@ window.Management = (() => {
     selectTab("tasks");
     $("tab-tasks").focus();
   };
-  $("runtime-release").onchange = renderVersions;
+  $("runtime-release").onchange = () => renderVersions();
   $("runtime-upgrade").onclick = () => {
     const r = releases.find((r) => r.version === $("runtime-release").value);
     if (r)

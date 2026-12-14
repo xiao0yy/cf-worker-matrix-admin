@@ -1054,7 +1054,7 @@ test("large plan review survives refresh and offers apply only for a matching li
   assert.equal(get("storage-review-actions").querySelector("button"), null);
 });
 
-async function versionsBrowser(bridgeCatalog = []) {
+async function versionsBrowser(bridgeCatalog = [], releasesAPI) {
   const data = fixture(), sent = [];
   for (const i of data.instances) {
     i.agent.management_protocol = 1;
@@ -1065,6 +1065,7 @@ async function versionsBrowser(bridgeCatalog = []) {
   }
   const c = browser(async (path, options) => {
     if (path === "/api/bridge-releases") return Response.json({releases:bridgeCatalog});
+    if (releasesAPI && path.startsWith("/api/releases")) return releasesAPI(path);
     if (path === "/api/releases") return Response.json({releases:[
       {version:"0.4.5", manifest_sha256:"b".repeat(64)},
       {version:"0.4.4", manifest_sha256:"a".repeat(64)},
@@ -1081,6 +1082,96 @@ async function versionsBrowser(bridgeCatalog = []) {
   await new Promise(r=>setImmediate(r));
   return {c, data, sent, get:id=>c.document.getElementById(id)};
 }
+
+function releaseCatalog(versions, checked = Date.now()) {
+  return Response.json({
+    checked_at: new Date(checked).toISOString(),
+    releases: versions.map(version => ({version, manifest_sha256:"b".repeat(64)})),
+  });
+}
+
+test("an older cached catalog never offers downtime or installation, manual check selects the newest version", async () => {
+  const requests = [];
+  const {c, data, sent, get} = await versionsBrowser([], path => {
+    requests.push(path);
+    return path === "/api/releases"
+      ? releaseCatalog(["0.4.4", "0.4.2"])
+      : releaseCatalog(["0.4.4", "0.4.6", "0.4.10", "0.4.5"]);
+  });
+  const owner = data.instances[0];
+  owner.agent.software.version = "0.4.5";
+  setSnapshot(c, data);
+  const picker = get("runtime-release");
+  assert.equal(picker.disabled, true);
+  assert.doesNotMatch(picker.textContent, /0\.4\.4/);
+  assert.match(get("runtime-state").textContent, /暂无可升级版本/);
+  assert.equal(get("runtime-stop").hidden, true);
+  get("runtime-stop").onclick();
+  assert.ok(!get("action-dialog").open);
+  Object.assign(owner.report, {serving:false, blocked:true});
+  setSnapshot(c, data);
+  assert.equal(get("runtime-upgrade").disabled, true);
+  assert.equal(get("runtime-resume").hidden, false);
+  Object.assign(owner.report, {serving:true, blocked:false});
+  setSnapshot(c, data);
+  const checking = get("release-refresh").onclick();
+  assert.equal(get("release-refresh").disabled, true);
+  await get("release-refresh").onclick();
+  await checking;
+  assert.deepEqual(requests, ["/api/releases", "/api/releases?refresh=1"]);
+  assert.match(get("release-message").textContent, /GitHub/);
+  assert.equal(picker.value, "0.4.10");
+  assert.deepEqual([...picker.options].map(o => o.value), ["0.4.10","0.4.6","0.4.5"]);
+  assert.equal(get("runtime-stop").hidden, false);
+  picker.value = "0.4.6";
+  picker.onchange();
+  setSnapshot(c, data);
+  assert.equal(picker.value, "0.4.6", "preserve choice during status polling");
+  data.instances[1].agent.software.version = "0.4.9";
+  get("target").value = "node-b";
+  get("target").onchange();
+  assert.equal(picker.value, "0.4.10");
+  assert.deepEqual(sent, []);
+});
+
+test("manual refresh replaces a previous default and blocks stale commands during a failed refresh", async () => {
+  let check = 0;
+  const {c,data,get,sent} = await versionsBrowser([], () => {
+    if (++check === 1) return releaseCatalog(["0.4.5","0.4.4"]);
+    if (check === 2) return releaseCatalog(["0.4.5","0.4.6","0.4.4"]);
+    return Response.json({error:"GitHub 暂不可用"}, {status:502});
+  });
+  assert.equal(get("runtime-release").value, "0.4.5");
+  await get("release-refresh").onclick();
+  assert.equal(get("runtime-release").value, "0.4.6");
+  get("runtime-stop").onclick();
+  get("action-confirm").value = "确认";
+  const pending = get("release-refresh").onclick();
+  assert.equal(get("runtime-stop").disabled, true);
+  await get("action-submit").onclick();
+  await pending;
+  assert.match(get("release-message").textContent, /检查失败.*GitHub/);
+  assert.equal(get("runtime-stop").hidden, true);
+  assert.equal(get("release-refresh").disabled, false);
+  Object.assign(data.instances[0].report, {serving:false, blocked:true});
+  setSnapshot(c, data);
+  assert.equal(get("runtime-upgrade").disabled, true);
+  assert.equal(get("runtime-resume").hidden, false);
+  assert.deepEqual(sent, []);
+});
+
+test("opening the tab never renews the server's original cache timestamp", async () => {
+  let checks = 0;
+  const {c,get} = await versionsBrowser([], () => ++checks === 1
+    ? releaseCatalog(["0.4.4"], Date.now()-3600001)
+    : releaseCatalog(["0.4.6"]));
+  for (let n=0; n<2; n++) {
+    evaluate(c, 'window.Management.selectTab("backups"); window.Management.selectTab("updates")');
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(checks, 2);
+  assert.equal(get("runtime-release").value, "0.4.6");
+});
 
 test("online upgrade provides explicit stop, install and resume in the same panel without preflight", async () => {
   const {c, data, sent, get} = await versionsBrowser();
