@@ -1064,7 +1064,8 @@ async function versionsBrowser(bridgeCatalog = [], releasesAPI) {
     delete i.agent.preflight;
   }
   const c = browser(async (path, options) => {
-    if (path === "/api/bridge-releases") return Response.json({releases:bridgeCatalog});
+    if (path === "/api/bridge-releases")
+      return typeof bridgeCatalog === "function" ? bridgeCatalog() : Response.json({releases:bridgeCatalog});
     if (releasesAPI && path.startsWith("/api/releases")) return releasesAPI(path);
     if (path === "/api/releases") return Response.json({releases:[
       {version:"0.4.5", manifest_sha256:"b".repeat(64)},
@@ -1318,8 +1319,8 @@ const bridgeCatalog = [
   {version:"v0.2611.0", image_digest:"sha256:"+"b".repeat(64)},
   {version:"v0.2610.0", image_digest:"sha256:"+"a".repeat(64)},
 ];
-async function bridgeBrowser() {
-  const page = await versionsBrowser(bridgeCatalog);
+async function bridgeBrowser(catalog = bridgeCatalog) {
+  const page = await versionsBrowser(catalog);
   const {c, data, get} = page;
   assert.match(get("bridge-guide").textContent,/先升级.*Matrix Admin/);
   assert.equal(get("bridge-upgrade").disabled,true);
@@ -1333,6 +1334,29 @@ async function bridgeBrowser() {
   setSnapshot(c,data);
   return page;
 }
+test("failed bridge refresh reports the stage, blocks stale approval, and permits a fresh check",async()=>{
+  let denied=false;
+  const {get,sent}=await bridgeBrowser(()=>denied
+    ? Response.json({error:"读取 GHCR 镜像标签失败（HTTP 403）"},{status:502})
+    : Response.json({releases:bridgeCatalog}));
+  const pending=get("bridge-upgrade").onclick();
+  denied=true;
+  const checking=get("bridge-refresh").onclick();
+  get("confirm-accept").onclick();
+  await Promise.all([pending,checking]);
+  assert.deepEqual(sent,[]);
+  assert.match(get("bridge-guide").textContent,/镜像标签.*403/);
+  assert.match(get("bridge-release").textContent,/检查失败/);
+  assert.equal(get("bridge-upgrade").disabled,true);
+  assert.equal(get("bridge-refresh").disabled,false);
+  assert.equal(get("runtime-release").value,"0.4.5");
+  denied=false;
+  await get("bridge-refresh").onclick();
+  assert.equal(get("bridge-release").value,"v0.2611.0");
+  assert.equal(get("bridge-upgrade").disabled,false);
+  assert.deepEqual(sent,[]);
+});
+
 test("one confirmation upgrades the bridge without runtime upgrade, manual fence or handover", async () => {
   const {get,sent} = await bridgeBrowser();
   assert.equal(get("bridge-version").textContent,"v0.2610.0");

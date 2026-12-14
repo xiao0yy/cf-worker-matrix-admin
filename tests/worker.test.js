@@ -503,7 +503,7 @@ function mockRegistry(t) {
   globalThis.fetch=async (url,opts)=>{
     if (!String(url).startsWith('https://ghcr.io/')) return previous(url,opts);
     calls.push(url);
-    assert.equal(opts.redirect,'error');
+    assert.equal(opts.redirect,'manual');
     if (url==='https://ghcr.io/token?service=ghcr.io&scope=repository:xiao0yy/matrix-telegram:pull')
       return Response.json({token:'registry-token'});
     assert.equal(url,'https://ghcr.io/v2/xiao0yy/matrix-telegram/tags/list?n=1000');
@@ -545,6 +545,63 @@ test('bridge catalog requires Access and lists only unambiguous fixed public dig
   assert.equal(failed.status,502);
   assert.doesNotMatch(await failed.text(),/private failure|registry-token/);
 });
+test('GHCR failures identify the stage, reject redirects and keep the credential private',async t=>{
+  const {env,CONTROL}=await fixture(), previous=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=previous;});
+  for (const [step,reply,message] of [
+    ['token',Response.redirect('https://other.example/secret'),/匿名授权.*HTTP 302/],
+    ['token',new Response('secret',{status:403}),/匿名授权.*HTTP 403/],
+    ['token',Response.json({token:''}),/匿名授权.*缺少令牌/],
+    ['tags',Response.redirect('https://other.example/secret',307),/镜像标签.*HTTP 307/],
+    ['tags',new Response('secret',{status:429}),/镜像标签.*HTTP 429/],
+    ['tags',new Response('secret'),/镜像标签.*响应格式/],
+    ['tags',Response.json({name:'other',tags:[]}),/镜像标签.*仓库/],
+  ]) {
+    const calls=[];
+    globalThis.fetch=async (url,opts)=>{
+      if (String(url).includes('/cdn-cgi/')) return previous(url,opts);
+      const token=new URL(url).pathname==='/token';
+      calls.push([new URL(url).hostname,opts.redirect,opts.headers.Authorization]);
+      return token && step==='tags' ? Response.json({token:'secret'}) : reply;
+    };
+    const r=await worker.fetch(request(env,'/api/bridge-releases'),env);
+    assert.equal(r.status,502);
+    const {error}=await r.json();
+    assert.match(error,message);
+    assert.doesNotMatch(error,/secret|other.example/);
+    const expected=[['ghcr.io','manual',undefined]];
+    if(step==='tags') expected.push(['ghcr.io','manual','Bearer secret']);
+    assert.deepEqual(calls,expected);
+  }
+  assert.deepEqual(CONTROL.writes,[]);
+});
+
+test('a redirect during the final bridge tag check never queues a command',async t=>{
+  const f=await bridgeFixture(), previous=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=previous;});
+  globalThis.fetch=async url=>new URL(url).pathname==='/token'
+    ? Response.json({token:'secret'}) : Response.redirect('https://other.example/');
+  await assert.rejects(()=>submit(f.env,f.command),/镜像标签.*HTTP 302/);
+  assert.deepEqual(f.CONTROL.writes,[]);
+});
+
+test('DNS requests also use workerd manual redirects and never forward credentials',async t=>{
+  const {env,CONTROL}=await fixture(), previous=globalThis.fetch,calls=[];
+  Object.assign(env,{CF_ZONE_ID:'a'.repeat(32),CF_RECORD_ID:'b'.repeat(32),
+    CF_RECORD_NAME:'test.example',CF_DNS_TOKEN:'dns-token'});
+  t.after(()=>{globalThis.fetch=previous;});
+  globalThis.fetch=async(url,opts)=>{
+    if (String(url).includes('/cdn-cgi/')) return previous(url,opts);
+    calls.push([new URL(url).hostname,opts.method,opts.redirect]);
+    return Response.redirect('https://other.example/',307);
+  };
+  const r=await worker.fetch(request(env,'/api/dns'),env);
+  assert.equal(r.status,502);
+  assert.equal((await r.json()).error,'Cloudflare DNS HTTP 307');
+  assert.deepEqual(calls,[['api.cloudflare.com','GET','manual']]);
+  assert.deepEqual(CONTROL.writes,[]);
+});
+
 test('bridge upgrade rechecks a live owner and exact newer release, only queues one job', async t=>{
   const calls=mockRegistry(t);
   for(const change of [{version:'latest'},{version:'v0.2611.0;echo'},{repo:'other'},{current_image_id:imageHash('4')},{image_digest:imageHash('a')}]){

@@ -201,7 +201,7 @@ async function dns(env,body) {
   if(!env.CF_DNS_TOKEN||!env.CF_ZONE_ID||!env.CF_RECORD_ID||!env.CF_RECORD_NAME)throw new Fault(409,'Cloudflare DNS API 未启用，可手动修改 IP');
   if(!/^[a-f0-9]{32}$/i.test(env.CF_ZONE_ID)||!/^[a-f0-9]{32}$/i.test(env.CF_RECORD_ID))throw new Fault(503,'Cloudflare 记录配置无效');
   const url=`https://api.cloudflare.com/client/v4/zones/${env.CF_ZONE_ID}/dns_records/${env.CF_RECORD_ID}`;
-  const call=async(method,payload)=>{const response=await fetch(url,{method,redirect:'error',headers:{Authorization:'Bearer '+env.CF_DNS_TOKEN,'Content-Type':'application/json'},body:payload?JSON.stringify(payload):undefined,signal:AbortSignal.timeout(10000)});if(!response.ok)throw new Fault(502,'Cloudflare DNS HTTP '+response.status);const result=await response.json();if(!result.success)throw new Fault(502,'Cloudflare DNS API 失败');return result.result;};
+  const call=async(method,payload)=>{const response=await fetch(url,{method,redirect:'manual',headers:{Authorization:'Bearer '+env.CF_DNS_TOKEN,'Content-Type':'application/json'},body:payload?JSON.stringify(payload):undefined,signal:AbortSignal.timeout(10000)});if(!response.ok)throw new Fault(502,'Cloudflare DNS HTTP '+response.status);const result=await response.json();if(!result.success)throw new Fault(502,'Cloudflare DNS API 失败');return result.result;};
   const old=await call('GET');if(old.name!==env.CF_RECORD_NAME||old.type!=='A')throw new Fault(409,'Cloudflare 记录名称或类型不符');
   if(!body)return {record:old};
   if(!safe(body.id)||!/^\d{1,3}(\.\d{1,3}){3}$/.test(body.ip)||body.ip.split('.').some(x=>Number(x)>255)||body.expected_ip!==old.content)throw new Fault(409,'IP 无效或 DNS 已变化，请刷新');

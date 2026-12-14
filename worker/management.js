@@ -340,18 +340,21 @@ async function digest(text) {
     .map((v) => v.toString(16).padStart(2, "0"))
     .join("");
 }
-async function fetchText(url, max, registryHeaders) {
+async function fetchText(url, max, registry) {
   const r = await fetch(url, {
     headers: {
       Accept: "application/json",
       "User-Agent": "matrix-admin",
-      ...registryHeaders,
+      ...(registry?.token ? {Authorization: "Bearer " + registry.token} : {}),
     },
     cache: "no-store",
-    redirect: registryHeaders ? "error" : "follow",
+    // workerd supports manual and follow only. Reject registry redirects
+    // below, before any token could be forwarded to a different endpoint.
+    redirect: registry ? "manual" : "follow",
     signal: AbortSignal.timeout(10000),
   });
-  if (!r.ok) fail("读取静态版本目录失败（HTTP " + r.status + "）", 502);
+  const stage = registry?.stage ?? "读取静态版本目录";
+  if (!r.ok) fail(stage + "失败（HTTP " + r.status + "）", 502);
   const reader = r.body.getReader();
   let bytes = 0;
   const parts = [];
@@ -361,7 +364,7 @@ async function fetchText(url, max, registryHeaders) {
     bytes += value.length;
     if (bytes > max) {
       await reader.cancel();
-      fail("版本目录响应过大", 502);
+      fail(stage + "失败（响应过大）", 502);
     }
     parts.push(value);
   }
@@ -438,25 +441,28 @@ const bridgeVersion = (v) => typeof v === "string" &&
 const imageDigest = (v) => typeof v === "string" && /^sha256:[a-f0-9]{64}$/.test(v);
 const mirror = "xiao0yy/matrix-telegram";
 
-// Query the public mirror directly. Neither a registry URL nor credentials
-// come from the browser. Never redirect the short-lived registry token.
-export async function bridgeReleases() {
-  let tags;
+// Do not surface response bodies, credentials or raw fetch exceptions.
+async function registryJSON(path, stage, max, token) {
   try {
-    const {token} = JSON.parse(await fetchText(
-      "https://ghcr.io/token?service=ghcr.io&scope=repository:" + mirror + ":pull",
-      16384, {Accept: "application/json"},
-    ));
-    if (!token || typeof token !== "string") throw new Error();
-    const catalog = JSON.parse(await fetchText(
-      "https://ghcr.io/v2/" + mirror + "/tags/list?n=1000", 256 * 1024,
-      {Accept:"application/json", Authorization:"Bearer " + token},
-    ));
-    if (catalog.name !== mirror || !Array.isArray(catalog.tags)) throw new Error();
-    tags = catalog.tags;
-  } catch {
-    fail("暂时无法读取 GHCR 的公开桥镜像，请稍后重试。", 502);
+    return JSON.parse(await fetchText("https://ghcr.io/" + path, max, {stage, token}));
+  } catch (error) {
+    if (error instanceof ManagementError) throw error;
+    const reason = error instanceof SyntaxError ? "响应格式无效" :
+      error?.name === "TimeoutError" ? "请求超时" : "请求异常";
+    fail(stage + "失败（" + reason + "）", 502);
   }
+}
+
+export async function bridgeReleases() {
+  const auth = await registryJSON("token?service=ghcr.io&scope=repository:" + mirror + ":pull",
+    "GHCR 匿名授权", 16384);
+  if (typeof auth?.token !== "string" || !auth.token.trim())
+    fail("GHCR 匿名授权失败（缺少令牌）", 502);
+  const catalog = await registryJSON("v2/" + mirror + "/tags/list?n=1000",
+    "读取 GHCR 镜像标签", 256 * 1024, auth.token);
+  if (catalog?.name !== mirror || !Array.isArray(catalog.tags))
+    fail("读取 GHCR 镜像标签失败（仓库或目录格式不符）", 502);
+  const tags = catalog.tags;
   const versions = new Map();
   for (const tag of tags) {
     if (typeof tag !== "string") continue;

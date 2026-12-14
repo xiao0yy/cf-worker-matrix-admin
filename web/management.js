@@ -169,6 +169,7 @@ window.Management = (() => {
     )
       return "此操作需要正在服务的当前实例。";
     if (action === "upgrade-bridge") {
+      if (bridgeLoading || bridgeError) return "请先完成桥版本检查。";
       if (!owner || !i.report.serving || i.report.blocked !== false ||
           i.report.bound_epoch !== c.epoch || c.phase !== "ONLINE" || c.operation)
         return "请在正在服务的当前归属实例上升级，备用机会在交接时使用恢复点的镜像。";
@@ -602,7 +603,8 @@ window.Management = (() => {
       return option;
     }));
     if (versions.some(r => r.version === old)) picker.value = old;
-    if (!versions.length) picker.append(node("option", "", bridgeLoading ? "读取中…" : "暂无新版本"));
+    if (!versions.length) picker.append(node("option", "", bridgeLoading ? "读取中…" :
+      bridgeError ? "检查失败" : "暂无新版本"));
     picker.disabled = bridgeLoading || !versions.length;
     $("bridge-refresh").disabled = bridgeLoading;
     const p = bridgeParameters(i);
