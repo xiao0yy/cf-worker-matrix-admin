@@ -31,6 +31,8 @@ GitHub 执行机器能否访问源站需要实际运行确认。若源站认证�
 
 管理端支持 Linux amd64、单个 `telegram` 服务、`telegram-bridge` 容器、`restart: "no"` 和 `./data:/data` 绑定。Compose 需直接且唯一地引用当前镜像的完整摘要。任务会对比 Compose 解析结果，只允许镜像引用变化。
 
-自制镜像可能有不同的入口、用户和权限。隔离试运行只验证数据库和启动日志。切换到官方镜像前，请另外核对媒体转换、导入工具和自定义配置的兼容性。
+隔离试运行通过 Docker 日志识别 Matrix 连接器、状态表检查或迁移，以及 HTTP 监听。请保留标准输出的 INFO 日志，支持 JSON 和官方默认的彩色文本。迁移后会用新容器再次打开同一份副本，反复迁移或容器意外退出都会阻止停机。试运行不验证真实消息投递。
+
+自制镜像可能有不同的入口、用户和权限。切换到官方镜像前，请另外核对媒体转换、导入工具和自定义配置的兼容性。
 
 参考：[官方 Docker 部署](https://docs.mau.fi/bridges/general/docker-setup.html?bridge=telegram)、[GHCR 发布与权限](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)、[Skopeo copy](https://github.com/containers/skopeo/blob/main/docs/skopeo-copy.1.md)。

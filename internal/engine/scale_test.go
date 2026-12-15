@@ -119,6 +119,7 @@ func testRestoreResume(t *testing.T, e *Engine, s *Status, repoDir, bin string, 
 	real := ExecRunner{filepath.Join(e.Host.Root, "test-restore-logs")}
 	transfers := 0
 	deepRun, probes := false, 0
+	var probeRunning bool
 	e.Runner = runFunc(func(ctx context.Context, c Command) ([]byte, error) {
 		args := strings.ToLower(strings.Join(c.Args, " "))
 		if !deepRun && c.Name == e.Host.SQLite && (strings.Contains(args, "integrity_check") || strings.Contains(args, "foreign_key_check") || strings.Contains(args, "count(*)")) {
@@ -168,11 +169,13 @@ func testRestoreResume(t *testing.T, e *Engine, s *Status, repoDir, bin string, 
 			}
 			return nil, nil
 		case "logs":
-			return []byte("{\"message\":\"Starting Matrix connector\"}\n{\"message\":\"Starting HTTP listener\"}\n{\"message\":\"Database is up to date\",\"db_section\":\"matrix_state\"}\n"), nil
+			probeRunning = true
+			return []byte(bridgeCurrentLog), nil
 		case "stop", "rm":
+			probeRunning = false
 			return nil, nil
 		case "inspect":
-			return []byte(`[ {"State":{"Running":false,"ExitCode":0}} ]`), nil
+			return json.Marshal([]map[string]any{{"State": map[string]any{"Running": probeRunning}}})
 		case "compose":
 			if c.Args[len(c.Args)-1] == "--quiet" {
 				return nil, nil

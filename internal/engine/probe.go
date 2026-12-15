@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/xiao0yy/cf-worker-matrix-admin/internal/local"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/xiao0yy/cf-worker-matrix-admin/internal/local"
 )
 
 func copyOwner(source, dest string) error {
@@ -45,49 +48,128 @@ func (e *Engine) probe(ctx context.Context, bundle string, m Metadata, work stri
 	}
 	return local.JSON(filepath.Join(work, "result.json"), map[string]any{"database_startup_verified": true, "telegram_database_startup_verified": true, "production_started": false, "network": "none", "consistency": m.Consistency, "telegram_authentication_tested": false})
 }
+
+// mautrix only logs "Database is up to date" when no migration was needed.
+// "Upgrading database" is emitted BEFORE the transaction commits. If we see
+// it, require a fresh container to reopen the same isolated copy without
+// another migration. Never run either container against the live database.
 func (e *Engine) probeTelegram(ctx context.Context, tg, ref string) error {
+	migrated, err := e.runTelegramProbe(ctx, tg, ref)
+	if err != nil || !migrated {
+		return err
+	}
+	again, err := e.runTelegramProbe(ctx, tg, ref)
+	if err != nil {
+		return fmt.Errorf("桥数据库迁移后重启副本失败: %w", err)
+	}
+	if again {
+		return errors.New("桥数据库副本重启后仍需迁移，未确认迁移成功")
+	}
+	return nil
+}
+
+var (
+	logColor = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	// The official default stdout writer uses pretty-colored instead of JSON.
+	bridgeLine = regexp.MustCompile(`^\S+ INF (Starting Matrix connector|Starting HTTP listener|Database is up to date|Upgrading database)(?: |$)`)
+)
+
+type bridgeLog struct {
+	Message string `json:"message"`
+	Section string `json:"db_section"`
+}
+
+func parseBridgeLine(line string) bridgeLog {
+	var event bridgeLog
+	if json.Unmarshal([]byte(line), &event) == nil {
+		return event
+	}
+	line = logColor.ReplaceAllString(line, "")
+	match := bridgeLine.FindStringSubmatch(line)
+	if match == nil {
+		return bridgeLog{}
+	}
+	event = bridgeLog{Message: match[1]}
+	for _, field := range strings.Fields(line) {
+		if strings.HasPrefix(field, "db_section=") {
+			event.Section = strings.TrimPrefix(field, "db_section=")
+			break
+		}
+	}
+	return event
+}
+
+func bridgeStartup(logs []byte) (migrated bool, waiting error) {
+	var connector, state, listener bool
+	for _, line := range strings.Split(string(logs), "\n") {
+		v := parseBridgeLine(line)
+		switch v.Message {
+		case "Starting Matrix connector":
+			connector = true
+		case "Upgrading database":
+			if v.Section == "main" || v.Section == "matrix_state" {
+				migrated = true
+			}
+			if connector && v.Section == "matrix_state" {
+				state = true
+			}
+		case "Database is up to date":
+			if connector && v.Section == "matrix_state" {
+				state = true
+			}
+		case "Starting HTTP listener":
+			listener = state
+		}
+	}
+	switch {
+	case !connector:
+		return false, errors.New("等待 Matrix 连接器启动，请检查桥配置及 stdout 的 INFO 日志")
+	case !state:
+		return false, errors.New("等待 Matrix 状态表检查或迁移")
+	case !listener:
+		return false, errors.New("等待桥数据库检查后的 HTTP 监听启动")
+	}
+	return migrated, nil
+}
+
+func (e *Engine) runTelegramProbe(ctx context.Context, tg, ref string) (bool, error) {
 	tgName := "telegram-probe-" + local.RandomID()
 	defer e.docker(context.Background(), "rm", "-f", tgName)
 	if _, err := e.docker(ctx, "run", "-d", "--name", tgName, "--network", "none", "--read-only", "--memory", "128m", "--memory-swap", "192m", "--pids-limit", "96", "--cpus", "0.5", "--tmpfs", "/tmp:size=16m", "-v", tg+":/data", ref); err != nil {
-		return err
+		return false, err
 	}
+	var migrated bool
+	var failed error
 	if err := e.wait(ctx, 45*time.Second, func() error {
 		b, err := e.docker(ctx, "logs", tgName)
 		if err != nil {
 			return err
 		}
-		found := map[string]bool{}
-		for _, line := range strings.Split(string(b), "\n") {
-			var v struct {
-				Message string `json:"message"`
-				Section string `json:"db_section"`
-			}
-			if json.Unmarshal([]byte(line), &v) != nil {
-				continue
-			}
-			if v.Message == "Starting Matrix connector" || v.Message == "Starting HTTP listener" {
-				found[v.Message] = true
-			}
-			if v.Message == "Database is up to date" && v.Section == "matrix_state" {
-				found["state"] = true
-			}
+		c, err := e.inspect(ctx, tgName)
+		if err != nil {
+			return err
 		}
-		if len(found) != 3 {
-			return errors.New("waiting for bridge database startup")
+		if c.State.OOMKilled || !c.State.Running || c.State.Restarting {
+			failed = fmt.Errorf("桥试运行容器异常退出（退出码 %d，OOM=%t）", c.State.ExitCode, c.State.OOMKilled)
+			return nil // stop polling a failed container
 		}
-		return nil
-	}); err != nil {
+		migrated, err = bridgeStartup(b)
 		return err
+	}); err != nil {
+		return false, err
+	}
+	if failed != nil {
+		return false, failed
 	}
 	if _, err := e.docker(ctx, "stop", "--time", "10", tgName); err != nil {
-		return err
+		return false, err
 	}
 	c, err := e.inspect(ctx, tgName)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if c.State.Running || (c.State.ExitCode != 0 && c.State.ExitCode != 137 && c.State.ExitCode != 143) {
-		return errors.New("bridge probe failed")
+	if c.State.Running || c.State.Restarting || c.State.OOMKilled || (c.State.ExitCode != 0 && c.State.ExitCode != 137 && c.State.ExitCode != 143) {
+		return false, errors.New("桥试运行容器停止状态异常")
 	}
-	return nil
+	return migrated, nil
 }

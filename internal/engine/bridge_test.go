@@ -20,7 +20,7 @@ import (
 // Use real SQLite, plan/Compose files, task validation, locks and socket calls.
 // Stand in for the VPS Docker daemon and the remote backup repositories.
 func TestBridgeUpgrade(t *testing.T) {
-	for _, scenario := range []string{"success", "digest", "probe", "before", "unclean", "create", "after"} {
+	for _, scenario := range []string{"success", "migration", "repeat-migration", "exited", "oom", "digest", "probe", "before", "unclean", "create", "after"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			e := testEngine(t)
@@ -64,6 +64,12 @@ func TestBridgeUpgrade(t *testing.T) {
 			})
 			real := e.Runner
 			var creates, probes, before, after int
+			var probeRunning bool
+			var probeDir, probeName string
+			wantProbes := 1
+			if scenario == "migration" || scenario == "repeat-migration" {
+				wantProbes = 2
+			}
 			e.Runner = runFunc(func(ctx context.Context, cmd Command) ([]byte, error) {
 				if cmd.Name != e.Host.Docker {
 					return real.Run(ctx, cmd)
@@ -90,6 +96,13 @@ func TestBridgeUpgrade(t *testing.T) {
 					var c Container
 					c.ID, c.Image, c.Config.Image = "container", current.ID, current.Ref
 					c.State.Running = !maintenance.Load() && !strings.HasPrefix(a[1], "telegram-probe-")
+					if strings.HasPrefix(a[1], "telegram-probe-") {
+						c.State.Running = probeRunning && scenario != "exited" && scenario != "oom"
+						if scenario == "oom" {
+							c.State.OOMKilled = true
+							c.State.ExitCode = 137
+						}
+					}
 					if scenario == "unclean" && maintenance.Load() {
 						c.State.ExitCode = 137
 					}
@@ -105,15 +118,24 @@ func TestBridgeUpgrade(t *testing.T) {
 					if maintenance.Load() || !strings.Contains(args, "--network none") || strings.Contains(args, data+":/data") || a[len(a)-1] != next.Ref {
 						t.Fatalf("unsafe probe %v", a)
 					}
+					if probes > 1 && (probeRunning || probeDir != a[len(a)-2] || probeName == a[3]) {
+						t.Fatal("migration recheck must use a fresh container and the same isolated copy")
+					}
+					probeDir, probeName = a[len(a)-2], a[3]
+					probeRunning = true
 					if scenario == "probe" {
 						return nil, errors.New("probe failed")
 					}
 					return nil, nil
 				case "logs":
-					return []byte(`{"message":"Starting Matrix connector"}
-{"message":"Starting HTTP listener"}
-{"message":"Database is up to date","db_section":"matrix_state"}`), nil
+					if scenario == "repeat-migration" || (scenario == "migration" && probes == 1) {
+						return []byte(bridgeMigrationLog), nil
+					}
+					return []byte(bridgeCurrentLog), nil
 				case "stop", "rm":
+					if a[0] == "stop" {
+						probeRunning = false
+					}
 					if !strings.HasPrefix(a[len(a)-1], "telegram-probe-") {
 						t.Fatal("unguarded stop", a)
 					}
@@ -146,7 +168,7 @@ func TestBridgeUpgrade(t *testing.T) {
 				return nil, fmt.Errorf("unexpected Docker call %v", a)
 			})
 			job := bridgeJob{Engine: e, savePoint: func(_ context.Context, generation string, image Image) (string, error) {
-				if generation != root || image != current || maintenance.Load() || probes != 1 {
+				if generation != root || image != current || maintenance.Load() || probes != wantProbes || probeRunning {
 					t.Fatal("backup bound to wrong deployment or phase")
 				}
 				if image == old {
@@ -164,10 +186,15 @@ func TestBridgeUpgrade(t *testing.T) {
 			}}
 			must(t, e.taskAuthority(ctx, r))
 			result, err := job.run(ctx, r)
-			if scenario != "success" && err == nil {
+			if scenario != "success" && scenario != "migration" && err == nil {
 				t.Fatal("fault not detected")
 			}
 			switch scenario {
+			case "repeat-migration", "oom", "exited":
+				if probes != wantProbes || starts.Load() != 0 || before != 0 || creates != 0 || current != old || !strings.Contains(err.Error(), "未停机") {
+					t.Fatal("failed migration or aborted container passed preflight", err)
+				}
+				return
 			case "digest", "probe", "before":
 				if starts.Load() != 0 || creates != 0 || current != old || (scenario == "before" && before != 1) || (scenario == "probe" && probes != 1) {
 					t.Fatal("preflight failure changed production or wrong stage", err)
@@ -188,7 +215,7 @@ func TestBridgeUpgrade(t *testing.T) {
 			must(t, err)
 			got, err := os.ReadFile(compose)
 			must(t, err)
-			if string(got) != strings.Replace(content, old.Ref, next.Ref, 1) || current != next || maintenance.Load() || starts.Load() != 1 || before != 1 || probes != 1 || (creates == 2) != (scenario == "create") || (after == 2) != (scenario == "after") {
+			if string(got) != strings.Replace(content, old.Ref, next.Ref, 1) || current != next || maintenance.Load() || starts.Load() != 1 || before != 1 || probes != wantProbes || (creates == 2) != (scenario == "create") || (after == 2) != (scenario == "after") {
 				t.Fatal("incorrect transition or repeated downtime", starts.Load(), before, after, creates)
 			}
 			receipt := result.(map[string]string)
