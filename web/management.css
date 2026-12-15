@@ -115,8 +115,17 @@
 .version-summary {
   display: flex;
   align-items: flex-start;
-  gap: 40px;
+  gap: 24px;
   margin-bottom: 24px;
+}
+@media (min-width: 681px) {
+  .version-summary > :first-child {
+    flex: 0 0 128px;
+  }
+  #bridge-upgrade,
+  #tuwunel-upgrade {
+    min-width: 118px;
+  }
 }
 .version-summary strong {
   display: block;
@@ -157,13 +166,16 @@
   padding-top: 22px;
   border-top: 1px solid var(--line);
 }
+#tuwunel-version,
 #bridge-version {
   font-size: 21px;
   overflow-wrap: anywhere;
 }
+#tuwunel-guide,
 #bridge-guide {
   font-size: 13px;
 }
+#tuwunel-release,
 #bridge-release,
 #runtime-release {
   flex: 1;
@@ -240,6 +252,11 @@
   }
   .version-picker {
     width: 100%;
+  }
+  #tuwunel-release,
+  #bridge-release,
+  #runtime-release {
+    flex-basis: calc(100% - 72px);
   }
   .runtime-step {
     padding: 16px;

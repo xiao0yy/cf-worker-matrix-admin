@@ -11,7 +11,7 @@ import (
 	"github.com/xiao0yy/cf-worker-matrix-admin/internal/management"
 )
 
-func bridgeFixture(t *testing.T) (*Controller, *finalAuthority, *finalDocker, BridgePlan) {
+func bridgeFixture(t *testing.T) (*Controller, *finalAuthority, *finalDocker, ImagePlan) {
 	t.Helper()
 	c, store, d := finalFixture(t)
 	id := func(x string) string { return "sha256:" + strings.Repeat(x, 64) }
@@ -19,18 +19,18 @@ func bridgeFixture(t *testing.T) (*Controller, *finalAuthority, *finalDocker, Br
 	req := management.Request{ID: "job-one", Action: "upgrade-bridge", Target: "a", Cluster: "test", Created: c.now().UTC().Format(time.RFC3339),
 		Expected:   management.Expected{Revision: 4, Epoch: 2, Phase: "ONLINE", Owner: "a"},
 		Parameters: management.Parameters{Version: "v0.2611.0", ImageDigest: id("3"), CurrentImage: id("2")}}
-	plan := BridgePlan{Request: req, Snapshot: strings.Repeat("4", 64), ImageID: id("5"), Original: strings.Repeat("6", 64), Updated: strings.Repeat("7", 64)}
+	plan := ImagePlan{Request: req, Snapshot: strings.Repeat("4", 64), ImageID: id("5"), Original: strings.Repeat("6", 64), Updated: strings.Repeat("7", 64)}
 	saveBridge(t, c, plan)
 	return c, store, d, plan
 }
-func saveBridge(t *testing.T, c *Controller, p BridgePlan) {
+func saveBridge(t *testing.T, c *Controller, p ImagePlan) {
 	t.Helper()
 	if err := atomicJSON(filepath.Join(c.cfg.StateDir, "bridge", p.Request.ID+".json"), p); err != nil {
 		t.Fatal(err)
 	}
 }
 func transitionBridge(c *Controller, step string) error {
-	return c.bridgeAction(context.Background(), "/bridge-"+step, "job-one", "a", 2)
+	return c.imageAction(context.Background(), "/bridge-"+step, "job-one", "a", 2)
 }
 func TestBridgeUpgradeReservesOwnerAndBindsStoppedImageOnly(t *testing.T) {
 	for _, manual := range []bool{false, true} {
@@ -41,7 +41,7 @@ func TestBridgeUpgradeReservesOwnerAndBindsStoppedImageOnly(t *testing.T) {
 		if err := transitionBridge(c, "begin"); err != nil {
 			t.Fatal(err)
 		}
-		if !BridgeMaintenance(store.state, p.Request) || gateCode(c) != 403 || !c.journal.Blocked {
+		if !ImageMaintenance(store.state, p.Request) || gateCode(c) != 403 || !c.journal.Blocked {
 			t.Fatal("writers not fenced")
 		}
 		if c.resume(context.Background(), "a", 2) == nil || transitionBridge(c, "finish") == nil {
@@ -115,5 +115,64 @@ func TestBridgeRejectsUnrelatedAuthorityAndLostCommitRemainsFenced(t *testing.T)
 				t.Fatal("overwrote unrelated authority")
 			}
 		})
+	}
+}
+
+func TestTuwunelBindsOnlyTheReviewedServiceAndOperation(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		c, store, d, p := bridgeFixture(t)
+		c.cfg.Services[0].MountPath = "/var/lib/tuwunel"
+		p.Request.Action = "upgrade-tuwunel"
+		p.Request.Parameters.CurrentImage = c.cfg.Services[0].Image
+		p.Request.Parameters.Version = "v2.1.1"
+		save := func() {
+			t.Helper()
+			if err := atomicJSON(filepath.Join(c.cfg.StateDir, "tuwunel", p.Request.ID+".json"), p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		transition := func(step string) error {
+			return c.imageAction(context.Background(), "/tuwunel-"+step, p.Request.ID, "a", 2)
+		}
+		if transition("begin") == nil {
+			t.Fatal("accepted the bridge plan")
+		}
+		save()
+		if err := transition("begin"); err != nil {
+			t.Fatal(err)
+		}
+		var op FinalOperation
+		if json.Unmarshal(store.state.Operation, &op) != nil || op.Mode != "tuwunel-upgrade" || gateCode(c) != 403 {
+			t.Fatal("missing maintenance guard")
+		}
+		if transition("finish") == nil {
+			t.Fatal("missing stop proof accepted")
+		}
+		p.Stopped = true
+		save()
+		other := p
+		other.Request.Action = "upgrade-bridge"
+		other.Request.Parameters.CurrentImage = c.cfg.Services[1].Image
+		saveBridge(t, c, other)
+		if transitionBridge(c, "finish") == nil {
+			t.Fatal("cross-service maintenance release")
+		}
+		d.running["telegram-bridge"] = true
+		if transition("finish") == nil {
+			t.Fatal("bridge still running")
+		}
+		d.running["telegram-bridge"] = false
+		if manual {
+			if err := c.fence("operator stop"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := transition("finish"); err != nil {
+			t.Fatal(err)
+		}
+		j, err := readJournal(c.cfg)
+		if err != nil || j.Blocked != manual || j.Services[0].Image != p.ImageID || j.Services[1] != c.cfg.Services[1] || j.Services[0].DataPath != "/matrix" || store.state.Epoch != 2 || store.state.Owner != "a" || store.state.Phase != "ONLINE" {
+			t.Fatal(j, store.state, err)
+		}
 	}
 }

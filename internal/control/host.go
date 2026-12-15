@@ -122,7 +122,8 @@ func atomicJSON(path string, v any) error {
 }
 
 type Journal struct {
-	BridgeResume string           `json:"bridge_resume,omitempty"`
+	// Keep the original journal key for in-flight bridge upgrades.
+	ImageResume  string           `json:"bridge_resume,omitempty"`
 	Schema       int              `json:"schema"`
 	Cluster      string           `json:"cluster_id"`
 	Instance     string           `json:"instance_id"`

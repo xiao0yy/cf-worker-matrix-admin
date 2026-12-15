@@ -33,10 +33,7 @@ func (e *Engine) probe(ctx context.Context, bundle string, m Metadata, work stri
 	if err := local.CloneRocksDB(ctx, filepath.Join(bundle, "payload/database"), matrix); err != nil {
 		return err
 	}
-	name := "matrix-probe-" + local.RandomID()
-	defer e.docker(context.Background(), "rm", "-f", name)
-	args := []string{"run", "--rm", "--name", name, "--network", "none", "--memory", "192m", "--memory-swap", "384m", "--pids-limit", "128", "--cpus", "0.5", "--read-only", "--tmpfs", "/tmp:size=16m", "-v", matrix + ":/var/lib/tuwunel", "-e", "TUWUNEL_SERVER_NAME=" + m.Server, "-e", "TUWUNEL_DATABASE_PATH=/var/lib/tuwunel", "-e", "TUWUNEL_ADDRESS=0.0.0.0", "-e", "TUWUNEL_DB_CACHE_CAPACITY_MB=16", "-e", "TUWUNEL_DB_WRITE_BUFFER_CAPACITY_MB=8", "-e", "TUWUNEL_CACHE_CAPACITY_MODIFIER=0.1", "-e", "TUWUNEL_DB_POOL_MAX_WORKERS=2", "-e", "TUWUNEL_ALLOW_FEDERATION=false", m.Images["tuwunel"].Ref, "--maintenance", "--execute", "server shutdown"}
-	if _, err := e.Runner.Run(ctx, Command{Name: e.Host.Docker, Args: args, Timeout: 180 * time.Second}); err != nil {
+	if err := e.probeTuwunel(ctx, matrix, m.Server, m.Images["tuwunel"].Ref, false); err != nil {
 		return err
 	}
 	tg := filepath.Join(work, "telegram")
@@ -47,6 +44,30 @@ func (e *Engine) probe(ctx context.Context, bundle string, m Metadata, work stri
 		return err
 	}
 	return local.JSON(filepath.Join(work, "result.json"), map[string]any{"database_startup_verified": true, "telegram_database_startup_verified": true, "production_started": false, "network": "none", "consistency": m.Consistency, "telegram_authentication_tested": false})
+}
+
+func (e *Engine) probeTuwunel(ctx context.Context, matrix, server, ref string, checkpoint bool) error {
+	name := "matrix-probe-" + local.RandomID()
+	args := []string{
+		"run", "--rm", "--name", name, "--network", "none",
+		"--memory", "192m", "--memory-swap", "384m", "--pids-limit", "128", "--cpus", "0.5",
+		"--read-only", "--tmpfs", "/tmp:size=16m", "-v", matrix + ":/var/lib/tuwunel",
+		"-e", "TUWUNEL_SERVER_NAME=" + server, "-e", "TUWUNEL_DATABASE_PATH=/var/lib/tuwunel",
+		"-e", "TUWUNEL_ADDRESS=0.0.0.0", "-e", "TUWUNEL_DB_CACHE_CAPACITY_MB=16",
+		"-e", "TUWUNEL_DB_WRITE_BUFFER_CAPACITY_MB=8", "-e", "TUWUNEL_CACHE_CAPACITY_MODIFIER=0.1",
+		"-e", "TUWUNEL_DB_POOL_MAX_WORKERS=2", "-e", "TUWUNEL_ALLOW_FEDERATION=false",
+		ref, "--maintenance",
+	}
+	if checkpoint {
+		args = append(args, "--execute", checkpointCommand)
+	}
+	args = append(args, "--execute", "server shutdown")
+	if _, err := e.Runner.Run(ctx, Command{Name: e.Host.Docker, Args: args, Timeout: 180 * time.Second}); err != nil {
+		// A cancelled CLI process may leave a running container behind.
+		_, _ = e.docker(context.Background(), "rm", "-f", name)
+		return err
+	}
+	return nil
 }
 
 // mautrix only logs "Database is up to date" when no migration was needed.

@@ -7,14 +7,15 @@ window.Management = (() => {
     releases = [],
     releasesCheckedAt = "",
     releaseError = "",
-    bridgeVersions = [],
-    bridgeLoaded = 0,
-    bridgeLoading = false,
-    bridgeError = "",
     releaseLoading = false,
     tab = "backups",
     page = 0,
     takeoverContext = null;
+  const imagePanels = [
+    {key:"bridge", name:"Telegram Bridge", service:"telegram-bridge", upstream:"mautrix/telegram"},
+    {key:"tuwunel", name:"Tuwunel", service:"tuwunel", upstream:"matrix-construct/tuwunel"},
+  ].map(p => ({...p, action:"upgrade-" + p.key, versions:[], loaded:0, loading:false, error:""}));
+  const imagePanel = action => imagePanels.find(p => p.action === action);
   const terminal = new Set(["SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]);
   const states = {
     QUEUED: "等待执行",
@@ -46,6 +47,15 @@ window.Management = (() => {
     "bridge-bind": "核验挂载并更新镜像绑定",
     "bridge-health": "恢复服务并等待健康检查",
     "bridge-backup-after": "备份升级后的配置和数据库",
+    "tuwunel-wait": "等待当前操作或备份结束",
+    "tuwunel-pull": "下载并核对 Tuwunel 镜像",
+    "tuwunel-probe": "使用 RocksDB 副本断网试运行并验证重启",
+    "tuwunel-backup-before": "创建升级前恢复点",
+    "tuwunel-stop": "关闭入口并等待服务停止",
+    "tuwunel-recreate": "重建 Tuwunel 容器",
+    "tuwunel-bind": "核验挂载并更新镜像绑定",
+    "tuwunel-health": "恢复服务并等待健康检查",
+    "tuwunel-backup-after": "备份升级后的配置和数据库",
     "download-runtime": "下载并校验版本",
     "install-runtime": "安装运行程序",
     "claim-new-epoch": "取得新一代归属",
@@ -168,21 +178,25 @@ window.Management = (() => {
       (!owner || !i.report.serving || c.phase !== "ONLINE")
     )
       return "此操作需要正在服务的当前实例。";
-    if (action === "upgrade-bridge") {
-      if (bridgeLoading || bridgeError) return "请先完成桥版本检查。";
+    const panel = imagePanel(action);
+    if (panel) {
+      if (panel.loading || panel.error) return "请先完成版本检查。";
       if (!owner || !i.report.serving || i.report.blocked !== false ||
           i.report.bound_epoch !== c.epoch || c.phase !== "ONLINE" || c.operation)
         return "请在正在服务的当前归属实例上升级，备用机会在交接时使用恢复点的镜像。";
       if (i.agent.update) return "请先完成运行程序升级。";
-      const h = i.agent.health, installed = h?.checks?.["telegram-bridge"];
+      const h = i.agent.health, installed = h?.checks?.[panel.service];
       const age = Date.now() - Date.parse(h?.checked_at);
       if (h?.instance_id !== i.id || h.epoch !== c.epoch || !Number.isFinite(age) ||
           age < -30000 || age > 90000 || !installed?.container_running || !installed.image_digest ||
           !installed.image_id || installed.image_id !== parameters.current_image_id)
-        return "等待实例重新上报桥镜像和健康状态，请检查业务状态。";
-      if (!availableBridges(i).some(r => r.version === parameters.version &&
-          r.image_digest === parameters.image_digest))
-        return "暂无可升级的桥版本。";
+        return "等待实例重新上报镜像和健康状态，请检查业务状态。";
+      if (panel.key === "tuwunel" && !installed.version)
+        return "尚未识别 Tuwunel 版本，请检查业务状态后重试。";
+      if ($(panel.key + "-release").value !== parameters.version ||
+          !availableImages(panel,i).some(r => r.version === parameters.version &&
+            r.image_digest === parameters.image_digest))
+        return "暂无可升级的 " + panel.name + " 版本。";
     }
     if (action === "refresh-config" && owner && !stopped)
       return "当前服务实例需先停用，才能更新 nginx。";
@@ -193,7 +207,7 @@ window.Management = (() => {
       return "先停用当前归属实例，再执行备份回收计划。";
     if (
       action === "maintenance-recover" &&
-      (!owner || !stopped || c.phase !== "MAINTENANCE" || c.operation?.mode === "bridge-upgrade")
+      (!owner || !stopped || c.phase !== "MAINTENANCE" || c.operation?.mode !== "maintenance")
     )
       return "仅用于退出当前实例未完成的存储维护。";
     if (
@@ -205,7 +219,7 @@ window.Management = (() => {
       ["preflight", "restore-drill"].includes(action) &&
       c.phase === "MAINTENANCE"
     )
-      return "存储维护结束后再检查或恢复。";
+      return "维护结束后再检查或恢复。";
     return "";
   }
   async function queue(id, action, parameters = {}, confirm = true) {
@@ -215,22 +229,23 @@ window.Management = (() => {
       notice(why, true);
       return;
     }
+    const panel = imagePanel(action);
     const expected = expectedState(),
       bound = i.report.bound_epoch;
     if (
       confirm &&
       !(await confirmRequest(
-        action === "upgrade-bridge" ? "将 Telegram Bridge 升级至 " + parameters.version :
+        panel ? "将 " + panel.name + " 升级至 " + parameters.version :
           action === "upgrade-runtime" ? "安装 v" + parameters.version : actions[action]?.[0] || action,
         `实例：${instanceName(i)}。${description(action)}` +
-          (action === "upgrade-bridge" && !bridgeVersions.some(r => r.image_digest === bridgeImage(i)?.image_digest)
+          (panel && !currentVersion(panel,i)
             ? "当前镜像未识别，请确认目标版本更高。" : ""),
-        action === "upgrade-bridge" ? "确认停机并升级" : "确认提交",
+        panel ? "确认停机并升级" : "确认提交",
       ))
     )
       return;
     if (
-      !sameState(expected) ||
+      !sameState(expected) || (panel && selected()?.id !== id) ||
       blocker(findInstance(id), action, parameters) ||
       findInstance(id).report.bound_epoch !== bound
     ) {
@@ -252,6 +267,8 @@ window.Management = (() => {
         "backup-now": "保存当前数据库，媒体继续使用原 S3。",
         "refresh-config": "从恢复点刷新 nginx 配置，实例入口需保持关闭。",
         "restore-drill": "下载到独立目录，校验数据库；不会启用业务。",
+        "upgrade-tuwunel":
+          "先拉取官方镜像并在线备份，用独立的 RocksDB 副本断网试运行。通过后将暂时停用 Matrix 和桥，只更新 Tuwunel，自动恢复服务并再次备份。维护失败可能保持停用，数据库迁移后不会自动降级。",
         "upgrade-bridge":
           "先拉取镜像、断网试运行并备份。随后 Matrix 和桥会暂时停机，自动更新并恢复服务，再备份新版配置。失败可能保持停用，请查看任务记录。数据库迁移后不会自动降级。如有历史导入任务，请先确认已完成并核对兼容性。",
         "upgrade-runtime":
@@ -280,7 +297,7 @@ window.Management = (() => {
     render();
     if (tab === "updates") {
       loadReleases();
-      loadBridges();
+      for (const panel of imagePanels) loadImages(panel);
     }
   }
   function openTasks(id) {
@@ -491,6 +508,7 @@ window.Management = (() => {
     const rows = [...byId.values()]
       .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))
       .map((t) => {
+        const panel = imagePanel(t.request.action);
         const row = node("div", "maintenance-row task-row"),
           copy = node("div", "maintenance-copy"),
           heading = node("div", "task-heading");
@@ -498,8 +516,8 @@ window.Management = (() => {
           node(
             "strong",
             "",
-            t.request.action === "upgrade-bridge" && t.request.parameters?.version
-              ? "升级 Telegram Bridge 至 " + t.request.parameters.version
+            panel && t.request.parameters?.version
+              ? "升级 " + panel.name + " 至 " + t.request.parameters.version
               : actions[t.request.action]?.[0] || t.request.action,
           ),
           badge(
@@ -538,7 +556,7 @@ window.Management = (() => {
         row.append(copy);
         if (!terminal.has(t.state)) {
           const critical = t.stage === "install-runtime" ||
-            ["bridge-stop","bridge-recreate","bridge-bind","bridge-health"].includes(t.stage);
+            (panel && ["stop","recreate","bind","health"].some(stage => t.stage === panel.key+"-"+stage));
           const cancel = taskButton(
             critical ? "安装中，等待收尾" : "取消任务",
             i.id,
@@ -560,73 +578,86 @@ window.Management = (() => {
         : [node("p", "empty-state", "这台实例还没有维护任务。")],
     );
   }
-  function bridgeImage(i) {
-    return i?.agent?.health?.checks?.["telegram-bridge"];
+  function serviceImage(panel,i) {
+    return i?.agent?.health?.checks?.[panel.service];
   }
-  function availableBridges(i) {
-    const current = bridgeImage(i)?.image_digest;
-    const index = bridgeVersions.findIndex(r => r.image_digest === current);
-    return index < 0 ? bridgeVersions : bridgeVersions.slice(0, index);
+  function currentVersion(panel,i) {
+    const image = serviceImage(panel,i);
+    if (panel.key === "tuwunel") return image?.version;
+    return panel.versions.find(r => r.image_digest === image?.image_digest)?.version;
   }
-  async function loadBridges(force = false) {
-    if (!snapshot || bridgeLoading || (!force && Date.now() - bridgeLoaded < 300000)) return;
-    bridgeLoading = true;
-    bridgeError = "";
-    renderBridge(selected());
+  function availableImages(panel,i) {
+    const current = currentVersion(panel,i);
+    if (!current) return panel.key === "bridge" ? panel.versions : [];
+    return panel.versions.filter(r => compareVersions(r.version, current) > 0 &&
+      r.image_digest !== serviceImage(panel,i)?.image_digest);
+  }
+  async function loadImages(panel,force = false) {
+    if (!snapshot || panel.loading || (!force && Date.now() - panel.loaded < 300000)) return;
+    panel.loading = true;
+    panel.error = "";
+    renderImage(panel,selected());
     try {
-      const result = await api("/api/bridge-releases");
-      if (!Array.isArray(result.releases)) throw new Error("未能读取桥镜像目录。");
-      bridgeVersions = result.releases;
-      bridgeLoaded = Date.now();
+      const result = await api("/api/" + panel.key + "-releases");
+      if (!Array.isArray(result.releases)) throw new Error("未能读取镜像目录。");
+      panel.versions = result.releases;
+      panel.loaded = Date.now();
     } catch (error) {
-      bridgeError = error.message;
-      bridgeVersions = [];
-      bridgeLoaded = 0;
+      panel.error = error.message;
+      panel.versions = [];
+      panel.loaded = 0;
     } finally {
-      bridgeLoading = false;
-      renderBridge(selected());
+      panel.loading = false;
+      renderImage(panel,selected());
     }
   }
-  function bridgeParameters(i) {
-    const v = bridgeVersions.find(r => r.version === $("bridge-release").value);
-    return {...v, current_image_id: bridgeImage(i)?.image_id};
+  function imageParameters(panel,i) {
+    const v = panel.versions.find(r => r.version === $(panel.key + "-release").value);
+    return {version:v?.version, image_digest:v?.image_digest, current_image_id:serviceImage(panel,i)?.image_id};
   }
-  function renderBridge(i) {
-    const image = bridgeImage(i);
-    const current = bridgeVersions.find(r => r.image_digest === image?.image_digest);
-    text("bridge-version", current?.version || image?.image_digest?.slice(7,19) || "尚未上报");
-    $("bridge-version").title = image?.image_digest || "";
-    const versions = availableBridges(i), picker = $("bridge-release"), old = picker.value;
+  function renderImage(panel,i) {
+    const {key,action,loading,error} = panel;
+    const image = serviceImage(panel,i), current = currentVersion(panel,i);
+    text(key+"-version", current || image?.image_digest?.slice(7,19) || "尚未上报");
+    $(key+"-version").title = image?.image_digest || "";
+    const versions = availableImages(panel,i), picker = $(key+"-release"), old = picker.value;
+    const sameInstance = picker.dataset.instance === i?.id;
+    picker.dataset.instance = i?.id || "";
     picker.replaceChildren(...versions.map(r => {
       const option = node("option", "", r.version);
       option.value = r.version;
       return option;
     }));
-    if (versions.some(r => r.version === old)) picker.value = old;
-    if (!versions.length) picker.append(node("option", "", bridgeLoading ? "读取中…" :
-      bridgeError ? "检查失败" : "暂无新版本"));
-    picker.disabled = bridgeLoading || !versions.length;
-    $("bridge-refresh").disabled = bridgeLoading;
-    const p = bridgeParameters(i);
-    const why = blocker(i, "upgrade-bridge", p);
-    const maintenance = snapshot?.control.operation?.mode === "bridge-upgrade" && snapshot.control.owner === i?.id;
-    const task = i?.agent?.active_tasks?.find(t => t.action === "upgrade-bridge");
+    if (sameInstance && versions.some(r => r.version === old)) picker.value = old;
+    if (!versions.length) {
+      const empty = node("option", "", loading ? "读取中…" : error ? "检查失败" :
+        key === "tuwunel" && !current ? "等待版本上报" : "暂无新版本");
+      empty.value = "";
+      picker.append(empty);
+    }
+    picker.disabled = loading || !versions.length;
+    $(key+"-refresh").disabled = loading;
+    const p = imageParameters(panel,i);
+    const why = blocker(i,action,p);
+    const maintenance = snapshot?.control.operation?.mode === key+"-upgrade" && snapshot.control.owner === i?.id;
+    const task = i?.agent?.active_tasks?.find(t => t.action === action);
     const busy = maintenance || !!task;
-    const supported = i?.agent?.actions?.includes("upgrade-bridge");
-    $("bridge-upgrade").disabled = busy || !!why || picker.disabled;
-    $("bridge-tasks").hidden = !busy;
-    $("bridge-notes").hidden = !p.version;
-    if (p.version) $("bridge-notes").href = "https://github.com/mautrix/telegram/releases/tag/" + encodeURIComponent(p.version);
-    text("bridge-guide",
-      busy ? (stages[task?.stage] || "桥升级维护中，请检查任务记录并按需重试原任务。") :
-      !supported ? "请先升级本机的 Matrix Admin 运行程序，以支持桥升级。" :
-      bridgeLoading ? "正在检查已同步的镜像…" : bridgeError || why ||
-      (current ? "" : "当前镜像未匹配到版本号，请核对目标版本，避免降级。") +
-      "自动试运行和备份，短暂停用 Matrix 和桥，升级完成后恢复服务并再次备份。");
+    const supported = i?.agent?.actions?.includes(action);
+    $(key+"-upgrade").disabled = busy || !!why || picker.disabled;
+    $(key+"-tasks").hidden = !busy;
+    $(key+"-notes").hidden = !p.version;
+    if (p.version) $(key+"-notes").href = "https://github.com/" + panel.upstream + "/releases/tag/" + encodeURIComponent(p.version);
+    text(key+"-guide",
+      busy ? (stages[task?.stage] || panel.name + " 升级维护中，请检查任务记录并按需重试原任务。") :
+      !supported ? "请先升级本机的 Matrix Admin 运行程序，以支持 " + panel.name + " 升级。" :
+      loading ? "正在检查镜像…" : error || why ||
+      (key === "tuwunel" ? "在线备份后用 RocksDB 副本试运行。通过后短暂停用 Matrix 和桥，自动恢复并重新备份。" :
+        (current ? "" : "当前镜像未匹配到版本号，请核对目标版本，避免降级。") +
+        "自动试运行和备份，短暂停用 Matrix 和桥，升级完成后恢复服务并再次备份。"));
   }
   function renderVersions(resetSelection = false) {
     const i = selected(), current = i?.agent?.software?.version;
-    renderBridge(i);
+    for (const panel of imagePanels) renderImage(panel,i);
     text("runtime-version", current || "尚未上报");
     const picker = $("runtime-release"), old = picker.value, options = runtimeOptions(i);
     const sameInstance = picker.dataset.instance === i?.id;
@@ -966,15 +997,20 @@ window.Management = (() => {
   }
   $("runtime-stop").onclick = () => runtimeAction("fence-local", "stop");
   $("runtime-resume").onclick = () => runtimeAction("resume-local", "resume");
-  $("bridge-refresh").onclick = () => loadBridges(true);
-  $("bridge-release").onchange = () => renderBridge(selected());
-  $("bridge-upgrade").onclick = () => {
-    if (!$("bridge-upgrade").disabled) return queue(selected()?.id, "upgrade-bridge", bridgeParameters(selected()));
-  };
-  $("bridge-tasks").onclick = $("runtime-tasks").onclick = () => {
+  $("runtime-tasks").onclick = () => {
     selectTab("tasks");
     $("tab-tasks").focus();
   };
+  for (const panel of imagePanels) {
+    const key = panel.key;
+    $(key+"-refresh").onclick = () => loadImages(panel,true);
+    $(key+"-release").onchange = () => renderImage(panel,selected());
+    $(key+"-upgrade").onclick = () => {
+      if (!$(key+"-upgrade").disabled)
+        return queue(selected()?.id, panel.action, imageParameters(panel,selected()));
+    };
+    $(key+"-tasks").onclick = $("runtime-tasks").onclick;
+  }
   $("runtime-release").onchange = () => renderVersions();
   $("runtime-upgrade").onclick = () => {
     const r = releases.find((r) => r.version === $("runtime-release").value);

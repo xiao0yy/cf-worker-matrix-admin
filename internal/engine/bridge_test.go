@@ -29,7 +29,7 @@ func TestBridgeUpgrade(t *testing.T) {
 			id := func(x string) string { return "sha256:" + strings.Repeat(x, 64) }
 			r.Parameters = management.Parameters{Version: "v0.2611.0", ImageDigest: id("b"), CurrentImage: id("1")}
 			old := Image{management.BridgeRepository + "@" + id("a"), id("1")}
-			next := Image{bridgeReference(r.Parameters), id("2")}
+			next := Image{management.BridgeRepository + "@" + r.Parameters.ImageDigest, id("2")}
 			current := old
 			root := filepath.Join(e.Host.Root, "generations/move/rebuilt")
 			project := filepath.Join(root, "deploy/telegram")
@@ -167,7 +167,7 @@ func TestBridgeUpgrade(t *testing.T) {
 				}
 				return nil, fmt.Errorf("unexpected Docker call %v", a)
 			})
-			job := bridgeJob{Engine: e, savePoint: func(_ context.Context, generation string, image Image) (string, error) {
+			job := imageJob{Engine: e, savePoint: func(_ context.Context, generation string, image Image, _ checkpointObserver) (string, error) {
 				if generation != root || image != current || maintenance.Load() || probes != wantProbes || probeRunning {
 					t.Fatal("backup bound to wrong deployment or phase")
 				}
@@ -250,14 +250,16 @@ func TestBridgeComposeOnlyChangesPinnedReference(t *testing.T) {
 	newRef := management.BridgeRepository + "@sha256:" + strings.Repeat("b", 64)
 	original := "services:\n  telegram:\n    image: " + oldRef + "\n    container_name: telegram-bridge\n    restart: \"no\"\n    volumes:\n      - ./data:/data\n"
 	write(t, path, original)
-	before, after, err := e.bridgeCompose(ctx, project, oldRef, newRef)
+	target, _ := management.ImageUpgrade("upgrade-bridge")
+	job := imageJob{Engine: e, target: target}
+	before, after, err := job.imageCompose(ctx, project, oldRef, newRef)
 	must(t, err)
 	if string(before) != original || string(after) != strings.Replace(original, oldRef, newRef, 1) {
 		t.Fatal("unexpected Compose edits")
 	}
 	for _, bad := range []string{original + "# " + oldRef, strings.Replace(original, "./data", "./other", 1), strings.Replace(original, "\"no\"", "always", 1)} {
 		write(t, path, bad)
-		if _, _, err = e.bridgeCompose(ctx, project, oldRef, newRef); err == nil {
+		if _, _, err = job.imageCompose(ctx, project, oldRef, newRef); err == nil {
 			t.Fatal("unsafe Compose accepted", bad)
 		}
 	}

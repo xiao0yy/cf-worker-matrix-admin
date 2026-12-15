@@ -76,7 +76,8 @@ mailbox 协议仍为 1；新增能力以 agent 报告的 management_protocol 和
 列表判断，旧实例不会收到不支持的动作。新增指令使用 `parameters` 严格结构，
 不同时接受 operation_id/source_epoch。Worker、mailbox 和任务执行器分别校验。
 
-动作：preflight、backup-now、restore-drill、upgrade-runtime、refresh-config、
+维护动作包括 preflight、backup-now、restore-drill、upgrade-runtime、
+upgrade-bridge、upgrade-tuwunel、refresh-config、
 health-check、confirm-delivery、force-takeover、storage-plan/storage-apply、
 cleanup-plan/cleanup-apply、maintenance-recover，以及 task-cancel/task-retry、
 handover-pause/handover-continue。只允许固定参数，没有执行任意命令的入口。
@@ -86,6 +87,14 @@ APPLIED 对维护任务表示本地持久队列已接收，结果在
 由独立 worker/mailbox 单调发布，旧报告不能覆盖更新结果。仅 FAILED、CANCELLED、
 INTERRUPTED 可显式重试；执行时仍校验原 authority，只有同一强制接管或维护操作
 允许对账自身已提交的状态。任务不因管理指令 TTL 到期而取消。
+
+镜像升级仅允许正在服务的 ONLINE owner 提交，参数限 `version`（正式版 `vX.Y.Z`）、
+`image_digest`（目标镜像摘要）和 `current_image_id`（本机当前镜像 ID）。
+两项哈希都包含 `sha256:` 前缀。实例健康报告的 `checks.tuwunel` 增加 `version`、
+`image_id` 和 `image_digest`。Worker 和实例分别核对目标版本与摘要。
+控制器按原 epoch 和 revision 条件写入 MAINTENANCE，模式为 `bridge-upgrade`
+或 `tuwunel-upgrade`。完成时核对同一任务、停写状态、容器及挂载，只更新目标
+服务的镜像绑定，原 owner 与 epoch 不变。存储维护恢复不能结束镜像升级。
 
 强制接管参数包含固定 snapshot_id/point_sha256、isolated_instances、
 isolation_method（powered-off / fully-isolated）、note、accept_data_loss。

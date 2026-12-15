@@ -21,9 +21,32 @@ type Expected struct {
 	Phase    string `json:"phase"`
 }
 
-const BridgeRepository = "ghcr.io/xiao0yy/matrix-telegram"
+const (
+	BridgeRepository  = "ghcr.io/xiao0yy/matrix-telegram"
+	TuwunelRepository = "ghcr.io/matrix-construct/tuwunel"
+)
 
-var bridgeVersion = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+// ImageTarget is selected by action. Neither the image repository nor any
+// deployment path, Docker argument or service index comes from the client.
+type ImageTarget struct {
+	Key, Name, Service, Container, Mount, Repository string
+	Index                                            int
+}
+
+func ImageUpgrade(action string) (ImageTarget, bool) {
+	switch action {
+	case "upgrade-bridge":
+		return ImageTarget{"bridge", "Telegram Bridge", "telegram", "telegram-bridge", "/data", BridgeRepository, 1}, true
+	case "upgrade-tuwunel":
+		return ImageTarget{"tuwunel", "Tuwunel", "tuwunel", "tuwunel", "/var/lib/tuwunel", TuwunelRepository, 0}, true
+	default:
+		return ImageTarget{}, false
+	}
+}
+
+var imageVersion = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+
+func StableImageVersion(v string) bool { return imageVersion.MatchString(v) }
 
 func ImageDigest(s string) bool {
 	return strings.HasPrefix(s, "sha256:") && local.SHA.MatchString(strings.TrimPrefix(s, "sha256:"))
@@ -70,7 +93,7 @@ type Task struct {
 	Result   any     `json:"result,omitempty"`
 }
 
-var Actions = []string{"preflight", "backup-now", "restore-drill", "upgrade-runtime", "upgrade-bridge", "refresh-config", "storage-plan", "storage-apply", "cleanup-plan", "cleanup-apply", "health-check", "confirm-delivery", "maintenance-recover", "force-takeover", "rollback-handover", "resume-owner"}
+var Actions = []string{"preflight", "backup-now", "restore-drill", "upgrade-runtime", "upgrade-bridge", "upgrade-tuwunel", "refresh-config", "storage-plan", "storage-apply", "cleanup-plan", "cleanup-apply", "health-check", "confirm-delivery", "maintenance-recover", "force-takeover", "rollback-handover", "resume-owner"}
 
 func IsTask(s string) bool {
 	for _, a := range Actions {
@@ -117,9 +140,9 @@ func (r Request) Validate() error {
 		allowed.Note = p.Note
 	case "backup-now":
 		allowed.Full = p.Full
-	case "upgrade-bridge":
-		if r.Expected.Owner != r.Target || r.Expected.Phase != "ONLINE" || !bridgeVersion.MatchString(p.Version) || !ImageDigest(p.ImageDigest) || !ImageDigest(p.CurrentImage) {
-			return errors.New("bridge upgrade requires the ONLINE owner, exact release, digest and current image ID")
+	case "upgrade-bridge", "upgrade-tuwunel":
+		if r.Expected.Owner != r.Target || r.Expected.Phase != "ONLINE" || !StableImageVersion(p.Version) || !ImageDigest(p.ImageDigest) || !ImageDigest(p.CurrentImage) {
+			return errors.New("image upgrade requires the ONLINE owner, exact release, digest and current image ID")
 		}
 		allowed.Version, allowed.ImageDigest, allowed.CurrentImage = p.Version, p.ImageDigest, p.CurrentImage
 	case "upgrade-runtime":

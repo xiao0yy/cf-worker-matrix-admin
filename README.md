@@ -33,6 +33,7 @@ matrix-admin status
 | [协议](PROTOCOL.md) | R2 控制和命令协议 |
 | [Worker 部署](docs/worker.md) | Cloudflare Git 构建、R2 绑定、Access |
 | [发版](docs/releases.md) | 单一版本来源、GitHub Actions 与附件 |
+| [Tuwunel 升级](docs/operations.md#升级-tuwunel) | 官方版本检查、断网试运行与自动停服升级 |
 | [Telegram 镜像](docs/telegram-image.md) | 上游镜像同步与[一键升级](docs/operations.md#升级-telegram-bridge) |
 
 当前支持 Linux amd64、systemd、Docker Compose 插件、nginx auth_request、

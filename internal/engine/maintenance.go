@@ -312,9 +312,12 @@ func (e *Engine) Health(ctx context.Context) (any, error) {
 		}
 		c, er := e.inspect(ctx, name)
 		check := map[string]any{"container_running": er == nil && c.State.Running && !c.State.Restarting, "error": errorText(er)}
-		if name == "telegram-bridge" && er == nil && validImage(Image{c.Config.Image, c.Image}) {
+		if er == nil && validImage(Image{c.Config.Image, c.Image}) {
 			check["image_id"] = c.Image
 			_, check["image_digest"], _ = strings.Cut(c.Config.Image, "@")
+			if name == "tuwunel" {
+				check["version"] = e.tuwunelVersion(ctx, c)
+			}
 		}
 		checks[name] = check
 	}

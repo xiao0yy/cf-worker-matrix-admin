@@ -191,7 +191,7 @@ func (c *Controller) fence(reason string) error {
 	c.deadline = time.Time{}
 	c.journal.Blocked = true
 	c.journal.Reason = reason
-	c.journal.BridgeResume = ""
+	c.journal.ImageResume = ""
 	err := c.saveLocked()
 	select {
 	case c.wake <- struct{}{}:
@@ -221,7 +221,7 @@ func (c *Controller) resume(ctx context.Context, instance string, epoch uint64) 
 		return errors.New("target handover is active; use its operation-specific action")
 	}
 	c.journal.Blocked = false
-	c.journal.BridgeResume = ""
+	c.journal.ImageResume = ""
 	c.journal.Reason = ""
 	c.journal.HighRevision = s.Revision
 	c.journal.HighEpoch = s.Epoch
@@ -430,8 +430,8 @@ func (c *Controller) admin(w http.ResponseWriter, r *http.Request) {
 		err = c.resume(r.Context(), request.Instance, request.Epoch)
 	case "/final-begin", "/final-begin-planned", "/final-stop", "/final-frozen", "/final-snapshot", "/final-complete", "/final-resume", "/final-verify":
 		err = c.finalAction(r.Context(), r.URL.Path, request.Instance, request.Epoch, request.Operation)
-	case "/bridge-begin", "/bridge-finish":
-		err = c.bridgeAction(r.Context(), r.URL.Path, request.Operation, request.Instance, request.Epoch)
+	case "/bridge-begin", "/bridge-finish", "/tuwunel-begin", "/tuwunel-finish":
+		err = c.imageAction(r.Context(), r.URL.Path, request.Operation, request.Instance, request.Epoch)
 	case "/maintenance-begin", "/maintenance-end":
 		err = c.maintenance(r.Context(), r.URL.Path, request.Operation, request.Instance, request.Epoch)
 	case "/handover-force":

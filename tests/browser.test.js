@@ -1054,7 +1054,7 @@ test("large plan review survives refresh and offers apply only for a matching li
   assert.equal(get("storage-review-actions").querySelector("button"), null);
 });
 
-async function versionsBrowser(bridgeCatalog = [], releasesAPI) {
+async function versionsBrowser(bridgeCatalog = [], releasesAPI, tuwunelCatalog = []) {
   const data = fixture(), sent = [];
   for (const i of data.instances) {
     i.agent.management_protocol = 1;
@@ -1066,6 +1066,8 @@ async function versionsBrowser(bridgeCatalog = [], releasesAPI) {
   const c = browser(async (path, options) => {
     if (path === "/api/bridge-releases")
       return typeof bridgeCatalog === "function" ? bridgeCatalog() : Response.json({releases:bridgeCatalog});
+    if (path === "/api/tuwunel-releases")
+      return typeof tuwunelCatalog === "function" ? tuwunelCatalog() : Response.json({releases:tuwunelCatalog});
     if (releasesAPI && path.startsWith("/api/releases")) return releasesAPI(path);
     if (path === "/api/releases") return Response.json({releases:[
       {version:"0.4.5", manifest_sha256:"b".repeat(64)},
@@ -1399,4 +1401,75 @@ test("bridge upgrade rejects stale review and stays disabled during maintenance 
   assert.equal(get("bridge-upgrade").disabled,true);
   assert.equal(get("bridge-tasks").hidden,false);
   assert.match(get("bridge-guide").textContent,/重建桥容器/);
+});
+
+const tuwunelCatalog = [
+  {version:"v2.10.0",image_digest:"sha256:"+"b".repeat(64)},
+  {version:"v2.9.0",image_digest:"sha256:"+"a".repeat(64)},
+  {version:"v2.8.0",image_digest:"sha256:"+"c".repeat(64)},
+];
+async function tuwunelBrowser(catalog=tuwunelCatalog) {
+  const page=await versionsBrowser(bridgeCatalog,undefined,catalog);
+  const {get,c,data}=page, owner=data.instances[0];
+  assert.match(get("tuwunel-guide").textContent,/先升级.*Matrix Admin/);
+  assert.equal(get("tuwunel-upgrade").disabled,true);
+  owner.agent.actions.push("upgrade-tuwunel");
+  owner.agent.health={checked_at:new Date().toISOString(),instance_id:owner.id,epoch:1,
+    checks:{tuwunel:{container_running:true,image_id:"sha256:"+"1".repeat(64),image_digest:tuwunelCatalog[1].image_digest}}};
+  setSnapshot(c,data);
+  assert.equal(get("tuwunel-upgrade").disabled,true);
+  assert.match(get("tuwunel-guide").textContent,/尚未识别/);
+  owner.agent.health.checks.tuwunel.version="v2.9.0";
+  setSnapshot(c,data);
+  return page;
+}
+test("Tuwunel upgrades with one confirmation, independent of bridge and runtime",async()=>{
+  const {get,sent}=await tuwunelBrowser();
+  assert.equal(get("tuwunel-version").textContent,"v2.9.0");
+  assert.equal(get("tuwunel-release").options.length,1);
+  assert.equal(get("tuwunel-release").value,"v2.10.0");
+  assert.equal(get("tuwunel-upgrade").disabled,false);
+  assert.match(get("tuwunel-notes").href,/matrix-construct\/tuwunel\/releases\/tag\/v2\.10\.0$/);
+  assert.equal(get("bridge-upgrade").disabled,true);
+  assert.equal(get("runtime-release").value,"0.4.5");
+  const pending=get("tuwunel-upgrade").onclick();
+  assert.match(get("confirm-title").textContent,/Tuwunel.*v2\.10\.0/);
+  assert.equal(get("confirm-accept").textContent,"确认停机并升级");
+  assert.deepEqual(sent,[]);
+  get("confirm-accept").onclick();
+  await pending;
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].action,"upgrade-tuwunel");
+  assert.equal(sent[0].target,"node-a");
+  assert.deepEqual(sent[0].parameters,{...tuwunelCatalog[0],current_image_id:"sha256:"+"1".repeat(64)});
+  assert.equal(get("panel-tasks").hidden,false);
+});
+test("Tuwunel drops stale approval, blocks a failed refresh and displays maintenance progress",async()=>{
+  let denied=false;
+  const {get,sent,c,data}=await tuwunelBrowser(()=>denied
+    ? Response.json({error:"镜像索引失败（HTTP 403）"},{status:502}):Response.json({releases:tuwunelCatalog}));
+  const owner=data.instances[0], image=owner.agent.health.checks.tuwunel;
+  const pending=get("tuwunel-upgrade").onclick();
+  image.version="v2.10.0";
+  setSnapshot(c,data);
+  get("confirm-accept").onclick();
+  await pending;
+  assert.deepEqual(sent,[]);
+  assert.match(get("tuwunel-guide").textContent,/暂无可升级/);
+  image.version="v2.9.0";
+  setSnapshot(c,data);
+  denied=true;
+  await get("tuwunel-refresh").onclick();
+  assert.equal(get("tuwunel-upgrade").disabled,true);
+  assert.match(get("tuwunel-guide").textContent,/403/);
+  assert.equal(get("bridge-release").value,bridgeCatalog[0].version);
+  denied=false;
+  await get("tuwunel-refresh").onclick();
+  assert.equal(get("tuwunel-upgrade").disabled,false);
+  Object.assign(data.control,{phase:"MAINTENANCE",operation:{mode:"tuwunel-upgrade",id:"tuwunel-test"}});
+  owner.agent.active_tasks=[{action:"upgrade-tuwunel",stage:"tuwunel-recreate"}];
+  setSnapshot(c,data);
+  assert.equal(get("tuwunel-upgrade").disabled,true);
+  assert.equal(get("tuwunel-tasks").hidden,false);
+  assert.match(get("tuwunel-guide").textContent,/重建 Tuwunel 容器/);
 });

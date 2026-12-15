@@ -71,10 +71,10 @@ func Cancel(root, id string) error {
 	if Terminal(t.State) {
 		return nil
 	}
-	if t.Request.Action == "upgrade-bridge" {
+	if target, ok := ImageUpgrade(t.Request.Action); ok {
 		switch t.Stage {
-		case "bridge-stop", "bridge-recreate", "bridge-bind", "bridge-health":
-			return errors.New("桥已进入停机升级阶段，请等待服务恢复")
+		case target.Key + "-stop", target.Key + "-recreate", target.Key + "-bind", target.Key + "-health":
+			return errors.New(target.Name + " 已进入停机升级阶段，请等待服务恢复")
 		}
 	}
 	return local.JSON(filepath.Join(Directory(root), id+".cancel"), map[string]any{"id": id, "at": stamp()})

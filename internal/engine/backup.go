@@ -86,7 +86,15 @@ func (e *Engine) Backup(ctx context.Context, full bool) (err error) {
 	}()
 	return e.backup(ctx, root, "", full)
 }
-func (e *Engine) backup(ctx context.Context, root, op string, full bool) (result error) {
+func (e *Engine) backup(ctx context.Context, root, op string, full bool) error {
+	return e.backupWithCheckpoint(ctx, root, op, full, nil)
+}
+
+// The observer can read a freshly published checkpoint before scratch cleanup.
+// Its outcome must never turn an already published backup into a pending retry.
+type checkpointObserver func(context.Context, string, Metadata)
+
+func (e *Engine) backupWithCheckpoint(ctx context.Context, root, op string, full bool, observe checkpointObserver) (result error) {
 	e.progress("prepare-backup")
 	s, err := e.permit(ctx, op, nil)
 	if err != nil {
@@ -294,6 +302,9 @@ func (e *Engine) backup(ctx context.Context, root, op string, full bool) (result
 			return err
 		}
 	}
+	if observe != nil && !resumed && op == "" {
+		observe(ctx, bundle, meta)
+	}
 	if op != "" {
 		if err = local.JSON(filepath.Join(base, "published.json"), receipt); err != nil {
 			return err
@@ -323,6 +334,17 @@ func (e *Engine) checkpointComplete(ctx context.Context, req checkpointRequest) 
 	text = strings.NewReplacer("\n", " ", "\r", " ").Replace(text)
 	if !regexp.MustCompile("Created checkpoint at[[:space:]`]+/var/lib/tuwunel/checkpoint-restic[`]?\\.").MatchString(text) {
 		return errors.New("checkpoint not complete")
+	}
+	return nil
+}
+
+func checkRocksManifest(database string) error {
+	current, err := local.ReadFile(filepath.Join(database, "CURRENT"), 256)
+	if err != nil || !regexp.MustCompile(`^MANIFEST-[0-9]+$`).MatchString(strings.TrimSpace(string(current))) {
+		return errors.New("RocksDB CURRENT invalid")
+	}
+	if st, err := os.Lstat(filepath.Join(database, strings.TrimSpace(string(current)))); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return errors.New("RocksDB manifest missing")
 	}
 	return nil
 }
@@ -432,12 +454,8 @@ func (e *Engine) stage(ctx context.Context, root, base, pending, op string, s St
 			return err
 		}
 	}
-	current, err := os.ReadFile(filepath.Join(database, "CURRENT"))
-	if err != nil || !regexp.MustCompile(`^MANIFEST-[0-9]+$`).MatchString(strings.TrimSpace(string(current))) {
-		return errors.New("RocksDB CURRENT invalid")
-	}
-	if st, err := os.Stat(filepath.Join(database, strings.TrimSpace(string(current)))); err != nil || st.Size() == 0 {
-		return errors.New("RocksDB manifest missing")
+	if err = checkRocksManifest(database); err != nil {
+		return err
 	}
 	// Only configuration subtrees created by this operation may be replaced on retry.
 	for _, n := range []string{"config", "telegram", "nginx", "control"} {

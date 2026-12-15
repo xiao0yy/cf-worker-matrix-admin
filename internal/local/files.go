@@ -2,6 +2,7 @@
 package local
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -196,7 +197,14 @@ func Copy(src, dst string) error {
 	return out.Sync()
 }
 func CopyTree(src, dst string) error {
+	return CopyTreeContext(context.Background(), src, dst)
+}
+
+func CopyTreeContext(ctx context.Context, src, dst string) error {
 	return filepath.WalkDir(src, func(p string, d fs.DirEntry, e error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if e != nil {
 			return e
 		}

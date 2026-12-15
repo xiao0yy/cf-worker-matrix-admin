@@ -516,14 +516,15 @@ function mockRegistry(t) {
   };
   return calls;
 }
-async function bridgeFixture(change={}) {
-  const f=await managedFixture('upgrade-bridge',{...bridgeRelease,current_image_id:imageHash('1'),...change});
+const tuwunelRelease={version:'v2.10.0',image_digest:imageHash('b')};
+async function imageFixture(action,release,checks,change) {
+  const f=await managedFixture(action,{...release,current_image_id:imageHash('1'),...change});
   f.command.expected.owner=f.control.owner='B';
   f.command.bound_epoch=1;
   const agent=await f.CONTROL.value(root+'agents/B.json');
   delete agent.preflight;
   agent.health={instance_id:'B',epoch:1,checked_at:new Date().toISOString(),
-    checks:{'telegram-bridge':{container_running:true,image_digest:imageHash('a'),image_id:imageHash('1')}}};
+    checks};
   const report=await f.CONTROL.value(root+'instances/B.json');
   Object.assign(report,{serving:true,blocked:false,bound_epoch:1});
   await f.CONTROL.set(root+'control.json',f.control);
@@ -531,6 +532,13 @@ async function bridgeFixture(change={}) {
   await f.CONTROL.set(root+'agents/B.json',agent);
   f.CONTROL.writes=[];
   return f;
+}
+const runningImage={container_running:true,image_digest:imageHash('a'),image_id:imageHash('1')};
+function bridgeFixture(change={}) {
+  return imageFixture('upgrade-bridge',bridgeRelease,{'telegram-bridge':runningImage},change);
+}
+function tuwunelFixture(change={}) {
+  return imageFixture('upgrade-tuwunel',tuwunelRelease,{tuwunel:{...runningImage,version:'v2.9.0'}},change);
 }
 test('bridge catalog requires Access and lists only unambiguous fixed public digests',async t=>{
   const {env}=await fixture(), calls=mockRegistry(t);
@@ -631,4 +639,104 @@ test('bridge upgrade rechecks a live owner and exact newer release, only queues 
   assert.equal(calls.length,queries);
   assert.equal(f.CONTROL.writes.length,2);
   assert(f.CONTROL.writes.every(k=>k.startsWith(root+'commands/B/')));
+});
+
+function mockTuwunelRegistry(t) {
+  const previous=globalThis.fetch, registry={calls:[],fault:''};
+  t.after(()=>{globalThis.fetch=previous;});
+  globalThis.fetch=async(url,opts)=>{
+    if (!String(url).startsWith('https://ghcr.io/')) return previous(url,opts);
+    registry.calls.push(url);
+    assert.equal(opts.redirect,'manual');
+    const name='matrix-construct/tuwunel';
+    if (url==='https://ghcr.io/token?service=ghcr.io&scope=repository:'+name+':pull')
+      return Response.json({token:'registry-token'});
+    assert.equal(opts.headers.Authorization,'Bearer registry-token');
+    const base='https://ghcr.io/v2/'+name+'/';
+    if (url===base+'tags/list?n=1000') return Response.json({name,tags:[
+      'latest','v2.9.0','v2.10.0','v2.10.0','v2.11.0-beta','v2.8.0','v2.7.0','v2.6.0','v2.5.0',
+    ]});
+    assert.match(opts.headers.Accept,/application\/vnd\.oci\.image\.index/);
+    assert.ok(url.startsWith(base+'manifests/'));
+    const tag=url.split('/').pop();
+    if (registry.fault==='redirect') return Response.redirect('https://other.example');
+    const amd={os:'linux',architecture:'amd64'};
+    const manifests=[
+      {platform:{...amd,variant:'v3'},digest:imageHash('3')},
+      {platform:{os:'linux',architecture:'arm64'},digest:imageHash('4')},
+    ];
+    if (tag==='v2.10.0' || tag==='v2.9.0') manifests.push({platform:amd,
+      digest:imageHash(registry.fault==='changed'?'d':tag==='v2.10.0'?'b':'a')});
+    if (registry.fault==='ambiguous') manifests.push({platform:{...amd,variant:'v1'},digest:imageHash('c')});
+    const text=JSON.stringify({mediaType:'application/vnd.oci.image.index.v1+json',schemaVersion:2,manifests});
+    const sha=registry.fault==='hash'?imageHash('0'):'sha256:'+await sha256(text);
+    return new Response(text,{headers:{'Docker-Content-Digest':sha}});
+  };
+  return registry;
+}
+
+test('Tuwunel checks only stable GHCR indexes, authenticates and selects portable linux/amd64 digests',async t=>{
+  const {env}=await fixture(), registry=mockTuwunelRegistry(t), path='/api/tuwunel-releases';
+  assert.equal((await worker.fetch(new Request('https://admin.example'+path),env)).status,401);
+  assert.deepEqual(registry.calls,[]);
+  const response=await worker.fetch(request(env,path),env);
+  assert.deepEqual(await response.json(),{releases:[tuwunelRelease,{version:'v2.9.0',image_digest:imageHash('a')}]});
+  assert.deepEqual(registry.calls.slice(2).map(u=>u.split('/').pop()),['v2.10.0','v2.9.0','v2.8.0','v2.7.0','v2.6.0']);
+  for(const fault of ['hash','ambiguous','redirect']) {
+    registry.fault=fault;
+    const r=await worker.fetch(request(env,path),env);
+    assert.equal(r.status,502);
+    assert.doesNotMatch(await r.text(),/other.example|registry-token/);
+  }
+});
+
+test('Tuwunel requires a current serving owner, newer version and matching tag at submission',async t=>{
+  const registry=mockTuwunelRegistry(t);
+  for(const change of [{version:'v2.8.0'},{version:'v2.9.0'},{version:'latest'},{current_image_id:imageHash('2')},{url:'other'}]){
+    const f=await tuwunelFixture(change);
+    await assert.rejects(()=>submit(f.env,f.command));
+    assert.deepEqual(f.CONTROL.writes,[]);
+  }
+  for(const mutate of [a=>a.actions=[],a=>a.health.checked_at='2020-01-01',a=>delete a.health.checks.tuwunel.version,
+    a=>a.active_tasks=[{action:'upgrade-bridge'}],a=>a.health.checks.tuwunel.container_running=false]){
+    const f=await tuwunelFixture(), key=root+'agents/B.json', agent=await f.CONTROL.value(key);
+    mutate(agent);
+    await f.CONTROL.set(key,agent);
+    f.CONTROL.writes=[];
+    await assert.rejects(()=>submit(f.env,f.command));
+    assert.deepEqual(f.CONTROL.writes,[]);
+  }
+  const standby=await managedFixture('upgrade-tuwunel',{...tuwunelRelease,current_image_id:imageHash('1')});
+  await assert.rejects(()=>submit(standby.env,standby.command));
+  assert.equal(registry.calls.length,0);
+  registry.fault='changed';
+  const f=await tuwunelFixture();
+  await assert.rejects(()=>submit(f.env,f.command),/版本或摘要已变化/);
+  assert.deepEqual(f.CONTROL.writes,[]);
+  registry.fault='';
+  assert.equal((await submit(f.env,f.command)).submitted,true);
+  const count=registry.calls.length;
+  assert.equal(count,6); // Only the reviewed index is checked per submission.
+  await submit(f.env,f.command);
+  assert.equal(registry.calls.length,count);
+  assert.equal(f.CONTROL.writes.length,2);
+  assert(f.CONTROL.writes.every(k=>k.startsWith(root+'commands/B/')));
+});
+
+test('storage recovery cannot close a service image upgrade',async()=>{
+  for (const mode of ['tuwunel-upgrade','bridge-upgrade','maintenance']) {
+    const f=await managedFixture('maintenance-recover');
+    f.command.expected.owner=f.control.owner='B';
+    f.command.expected.phase=f.control.phase='MAINTENANCE';
+    f.control.operation={mode,id:'in-progress'};
+    const report=await f.CONTROL.value(root+'instances/B.json');
+    await f.CONTROL.set(root+'instances/B.json',{...report,serving:false,blocked:true});
+    await f.CONTROL.set(root+'control.json',f.control);
+    f.CONTROL.writes=[];
+    if (mode==='maintenance') assert.equal((await submit(f.env,f.command)).submitted,true);
+    else {
+      await assert.rejects(()=>submit(f.env,f.command),/存储维护/);
+      assert.deepEqual(f.CONTROL.writes,[]);
+    }
+  }
 });

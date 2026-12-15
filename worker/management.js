@@ -22,6 +22,7 @@ export const taskActions = new Set([
   "restore-drill",
   "upgrade-runtime",
   "upgrade-bridge",
+  "upgrade-tuwunel",
   "refresh-config",
   "storage-plan",
   "storage-apply",
@@ -67,10 +68,11 @@ export function validateParameters(c) {
       if (p.full !== undefined && typeof p.full !== "boolean")
         fail("full 参数无效");
       break;
+    case "upgrade-tuwunel":
     case "upgrade-bridge":
       allowed = ["version", "image_digest", "current_image_id"];
-      if (!bridgeVersion(p.version) || !imageDigest(p.image_digest) || !imageDigest(p.current_image_id))
-        fail("请选择固定的桥版本，并核对当前镜像");
+      if (!stableTag(p.version) || !imageDigest(p.image_digest) || !imageDigest(p.current_image_id))
+        fail("请选择固定的正式版，并核对当前镜像");
       break;
     case "upgrade-runtime":
       allowed = ["version", "manifest_sha256"];
@@ -160,19 +162,27 @@ export function validateManagementTarget(c, state, instance) {
         fail("请选择比当前运行版本更新的正式版", 409);
     }
   }
-  if (c.action === "upgrade-bridge") {
-    const health = instance.agent.health, bridge = health?.checks?.["telegram-bridge"];
+  if (c.action === "upgrade-bridge" || c.action === "upgrade-tuwunel") {
+    const tuwunel = c.action === "upgrade-tuwunel";
+    const health = instance.agent.health, image = health?.checks?.[tuwunel ? "tuwunel" : "telegram-bridge"];
     const age = Date.now() - Date.parse(health?.checked_at);
     if (state.phase !== "ONLINE" || state.operation || state.owner !== c.target ||
         instance.report.bound_epoch !== state.epoch || instance.report.serving !== true ||
         instance.report.blocked !== false || instance.agent.update || instance.agent.active_tasks?.length)
       fail("只能升级正在服务且没有其他任务的当前归属实例", 409);
     if (!Number.isFinite(age) || age < -30000 || age > 90000 || health.instance_id !== c.target ||
-        health.epoch !== state.epoch || !bridge?.container_running ||
-        bridge.image_id !== c.parameters.current_image_id || !imageDigest(bridge.image_digest) ||
-        bridge.image_digest === c.parameters.image_digest)
-      fail("桥镜像已变化、已是目标版本或检查结果过期，请刷新", 409);
+        health.epoch !== state.epoch || !image?.container_running ||
+        image.image_id !== c.parameters.current_image_id || !imageDigest(image.image_digest) ||
+        image.image_digest === c.parameters.image_digest)
+      fail("镜像已变化、已是目标版本或检查结果过期，请刷新", 409);
+    if (tuwunel && (!stableTag(image.version) || !stableTag(c.parameters.version) ||
+        compareTags(c.parameters.version, image.version) <= 0))
+      fail("请选择高于当前 Tuwunel 版本的正式版", 409);
   }
+  if (c.action === "maintenance-recover" && (state.phase !== "MAINTENANCE" ||
+      state.operation?.mode !== "maintenance" || state.owner !== c.target ||
+      !instance.report.blocked || instance.report.serving))
+    fail("仅能结束当前归属实例的存储维护", 409);
   if (c.action === "force-takeover") {
     if (state.owner === c.target)
       fail("不能用旧备份覆盖当前归属实例，请选择另一台备用实例", 409);
@@ -334,16 +344,16 @@ export async function catalog(env, helpers, offset = 0) {
 async function digest(text) {
   return [
     ...new Uint8Array(
-      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+      await crypto.subtle.digest("SHA-256", typeof text === "string" ? new TextEncoder().encode(text) : text),
     ),
   ]
     .map((v) => v.toString(16).padStart(2, "0"))
     .join("");
 }
-async function fetchText(url, max, registry) {
+async function fetchBounded(url, max, registry) {
   const r = await fetch(url, {
     headers: {
-      Accept: "application/json",
+      Accept: registry?.index ? indexTypes.join(", ") : "application/json",
       "User-Agent": "matrix-admin",
       ...(registry?.token ? {Authorization: "Bearer " + registry.token} : {}),
     },
@@ -374,7 +384,7 @@ async function fetchText(url, max, registry) {
     buf.set(v, at);
     at += v.length;
   }
-  return new TextDecoder().decode(buf);
+  return {bytes:buf, headers:r.headers};
 }
 // GitHub's latest release permalink redirects to a public, stable tag.
 // Inspect the redirect only. Never follow a location supplied by the response.
@@ -398,7 +408,7 @@ async function staticReleases() {
   // verified snapshot only for a matching live tag, never on network errors.
   const index = legacyCatalog.releases.findIndex(r => r.tag === tag);
   const raw = index < 0
-    ? await fetchText(releaseRoot + "/download/" + tag + "/runtime-catalog.json", maxCatalogBytes)
+    ? new TextDecoder().decode((await fetchBounded(releaseRoot + "/download/" + tag + "/runtime-catalog.json", maxCatalogBytes)).bytes)
     : null;
   try {
     const catalog = raw === null
@@ -436,15 +446,23 @@ export async function releases(env, helpers, refresh = false) {
   return value;
 }
 
-const bridgeVersion = (v) => typeof v === "string" &&
-  /^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(v);
+const compareTags = (a,b) => a.localeCompare(b, "en", {numeric:true});
+const tuwunelRepo = "matrix-construct/tuwunel";
+const indexTypes = ["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"];
 const imageDigest = (v) => typeof v === "string" && /^sha256:[a-f0-9]{64}$/.test(v);
 const mirror = "xiao0yy/matrix-telegram";
 
 // Do not surface response bodies, credentials or raw fetch exceptions.
-async function registryJSON(path, stage, max, token) {
+async function registryJSON(path, stage, max, token, index = false) {
   try {
-    return JSON.parse(await fetchText("https://ghcr.io/" + path, max, {stage, token}));
+    const {bytes,headers} = await fetchBounded("https://ghcr.io/" + path, max, {stage, token,index});
+    const doc = JSON.parse(new TextDecoder().decode(bytes));
+    if (!index) return doc;
+    const sha = "sha256:" + await digest(bytes);
+    if (headers.get("Docker-Content-Digest") !== sha || doc?.schemaVersion !== 2 ||
+        !indexTypes.includes(doc.mediaType) || !Array.isArray(doc.manifests))
+      fail(stage + "失败（镜像索引或摘要不符）", 502);
+    return doc.manifests;
   } catch (error) {
     if (error instanceof ManagementError) throw error;
     const reason = error instanceof SyntaxError ? "响应格式无效" :
@@ -453,27 +471,31 @@ async function registryJSON(path, stage, max, token) {
   }
 }
 
-export async function bridgeReleases() {
-  const auth = await registryJSON("token?service=ghcr.io&scope=repository:" + mirror + ":pull",
+async function registryTags(repository) {
+  const auth = await registryJSON("token?service=ghcr.io&scope=repository:" + repository + ":pull",
     "GHCR 匿名授权", 16384);
   if (typeof auth?.token !== "string" || !auth.token.trim())
     fail("GHCR 匿名授权失败（缺少令牌）", 502);
-  const catalog = await registryJSON("v2/" + mirror + "/tags/list?n=1000",
+  const catalog = await registryJSON("v2/" + repository + "/tags/list?n=1000",
     "读取 GHCR 镜像标签", 256 * 1024, auth.token);
-  if (catalog?.name !== mirror || !Array.isArray(catalog.tags))
+  if (catalog?.name !== repository || !Array.isArray(catalog.tags))
     fail("读取 GHCR 镜像标签失败（仓库或目录格式不符）", 502);
-  const tags = catalog.tags;
+  return {tags:catalog.tags, token:auth.token};
+}
+
+export async function bridgeReleases() {
+  const {tags} = await registryTags(mirror);
   const versions = new Map();
   for (const tag of tags) {
     if (typeof tag !== "string") continue;
     const [v, sha, extra] = tag.split("-sha256-");
-    if (!bridgeVersion(v) || !hash(sha) || extra !== undefined) continue;
+    if (!stableTag(v) || !hash(sha) || extra !== undefined) continue;
     // Never guess which digest to use after the same version was republished.
     versions.set(v, versions.has(v) ? null : "sha256:" + sha);
   }
   const releases = [...versions].filter(([,sha]) => sha)
     .map(([version,image_digest]) => ({version,image_digest}))
-    .sort((a,b) => b.version.localeCompare(a.version, "en", {numeric:true}));
+    .sort((a,b) => compareTags(b.version, a.version));
   return {releases};
 }
 export async function verifyBridgeRelease(c, instance) {
@@ -484,4 +506,38 @@ export async function verifyBridgeRelease(c, instance) {
     r.image_digest === c.parameters.image_digest);
   if (selected < 0 || (installed >= 0 && selected >= installed))
     fail("请选择镜像目录中比当前版本更新的桥版本", 409);
+}
+
+// Pin one baseline child, not the multi-arch index. The same index selects
+// different config IDs on v1/v2/v3 CPUs, breaking guarded restore on a new VPS.
+async function tuwunelImage(version,token) {
+  const manifests = await registryJSON("v2/" + tuwunelRepo + "/manifests/" + version,
+    "读取 Tuwunel " + version + " 镜像索引", 256*1024, token, true);
+  const baseline = manifests.filter(m => m?.platform?.os === "linux" &&
+    m.platform.architecture === "amd64" && (!m.platform.variant || m.platform.variant === "v1"));
+  if (!baseline.length) return null;
+  if (baseline.length !== 1 || !imageDigest(baseline[0].digest))
+    fail("Tuwunel " + version + " 缺少唯一的 linux/amd64 镜像摘要",502);
+  return {version, image_digest:baseline[0].digest};
+}
+
+async function tuwunelCatalog() {
+  const {tags,token} = await registryTags(tuwunelRepo);
+  const versions = [...new Set(tags.filter(stableTag))].sort((a,b) => compareTags(b,a)).slice(0,5);
+  return {versions,token};
+}
+
+export async function tuwunelReleases() {
+  const {versions,token} = await tuwunelCatalog();
+  const candidates = await Promise.all(versions.map(version => tuwunelImage(version,token)));
+  const releases = candidates.filter(Boolean);
+  if (!releases.length) fail("GHCR 目录中没有支持 linux/amd64 的 Tuwunel 正式版",502);
+  return {releases};
+}
+
+export async function verifyTuwunelRelease(c) {
+  const {versions,token} = await tuwunelCatalog();
+  const {version,image_digest} = c.parameters;
+  if (!versions.includes(version) || (await tuwunelImage(version,token))?.image_digest !== image_digest)
+    fail("Tuwunel 版本或摘要已变化，请重新检查版本",409);
 }

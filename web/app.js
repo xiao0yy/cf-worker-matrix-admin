@@ -41,6 +41,7 @@ Object.assign(
       "restore-drill": "恢复演练",
       "upgrade-runtime": "升级运行程序",
       "upgrade-bridge": "升级 Telegram Bridge",
+      "upgrade-tuwunel": "升级 Tuwunel",
       "refresh-config": "刷新 nginx 配置",
       "force-takeover": "强制接管",
       "storage-plan": "生成备份清理计划",
@@ -381,7 +382,8 @@ function renderOverview() {
       (i) => !fresh(i) || !fresh(i, "agent") || instanceError(i),
     ) || [];
   const changing = snapshot && snapshot.control.phase !== "ONLINE";
-  const bridgeUpgrade = snapshot?.control.operation?.mode === "bridge-upgrade";
+  const mode = snapshot?.control.operation?.mode;
+  const upgrading = mode === "bridge-upgrade" ? "Telegram Bridge" : mode === "tuwunel-upgrade" ? "Tuwunel" : "";
   $("attention").hidden = !changing && !warnings.length;
   if (!$("attention").hidden) {
     $("attention").replaceChildren(
@@ -389,12 +391,12 @@ function renderOverview() {
         "span",
         "",
         changing
-          ? bridgeUpgrade ? "正在维护 Telegram Bridge，服务暂时停用。请在任务记录中核对进度。" :
+          ? upgrading ? "正在维护 " + upgrading + "，服务暂时停用。请在任务记录中核对进度。" :
             "交接正在进行，当前阶段：" +
               (phaseNames[snapshot.control.phase] || snapshot.control.phase)
           : `${warnings.length} 台实例需要检查。过期报告不能用来判断实例已停机。`,
       ),
-      bridgeUpgrade ? button("查看升级任务", () => window.Management.openTasks(snapshot.control.owner)) :
+      upgrading ? button("查看升级任务", () => window.Management.openTasks(snapshot.control.owner)) :
       button(changing ? "查看切换" : "查看详情", () =>
         changing ? navigate("switch") : openInstance(warnings[0].id),
       ),

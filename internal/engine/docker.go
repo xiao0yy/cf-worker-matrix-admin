@@ -15,8 +15,11 @@ type Container struct {
 	ID     string `json:"Id"`
 	Image  string
 	Config struct {
-		Image string
-		Env   []string
+		Image  string
+		Labels struct {
+			Version string `json:"org.opencontainers.image.version"`
+		}
+		Env []string
 	}
 	State struct {
 		Running, Restarting, OOMKilled bool
@@ -117,6 +120,13 @@ func (e *Engine) checkImage(ctx context.Context, i Image, pull bool) error {
 	}
 	return nil
 }
+func serviceMounts(name string) map[string]string {
+	if name == "telegram" {
+		return map[string]string{"/data": "data"}
+	}
+	return map[string]string{"/var/lib/tuwunel": "data", "/etc/tuwunel/appservices": "appservices", "/etc/tuwunel/registration-token": "registration-token"}
+}
+
 func (e *Engine) rewriteCompose(ctx context.Context, project string, i Image, telegram bool, n Network) error {
 	b, err := e.compose(ctx, project, "config", "--format", "json")
 	if err != nil {
@@ -144,10 +154,7 @@ func (e *Engine) rewriteCompose(ctx context.Context, project string, i Image, te
 	if !ok {
 		return errors.New("compose persistent mounts missing")
 	}
-	mounts := map[string]string{"/var/lib/tuwunel": "data", "/etc/tuwunel/appservices": "appservices", "/etc/tuwunel/registration-token": "registration-token"}
-	if telegram {
-		mounts = map[string]string{"/data": "data"}
-	}
+	mounts := serviceMounts(name)
 	seen := map[string]bool{}
 	for _, raw := range volumes {
 		mount, ok := raw.(map[string]any)

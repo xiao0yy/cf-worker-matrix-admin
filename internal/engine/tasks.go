@@ -163,8 +163,8 @@ func (e *Engine) taskAuthority(ctx context.Context, r management.Request) error 
 			return nil
 		}
 	}
-	if r.Action == "upgrade-bridge" {
-		return bridgeAuthority(s, r)
+	if _, ok := management.ImageUpgrade(r.Action); ok {
+		return imageAuthority(s, r)
 	}
 	if c.Revision == r.Expected.Revision && c.Epoch == r.Expected.Epoch && c.Owner == r.Expected.Owner && c.Phase == r.Expected.Phase {
 		return nil
@@ -212,8 +212,8 @@ func (e *Engine) executeTask(ctx context.Context, r management.Request) (any, er
 		return e.Health(ctx)
 	case "health-check":
 		return e.Health(ctx)
-	case "upgrade-bridge":
-		return (bridgeJob{Engine: e, savePoint: e.bridgeBackup}).run(ctx, r)
+	case "upgrade-bridge", "upgrade-tuwunel":
+		return (imageJob{Engine: e}).run(ctx, r)
 	case "upgrade-runtime":
 		e.progress("download-runtime")
 		dir := filepath.Join(e.Host.Root, "agent/downloads", r.ID)

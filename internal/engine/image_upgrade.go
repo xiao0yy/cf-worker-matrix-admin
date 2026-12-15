@@ -17,14 +17,14 @@ import (
 	"github.com/xiao0yy/cf-worker-matrix-admin/internal/management"
 )
 
-func bridgeAuthority(s Status, r management.Request) error {
+func imageAuthority(s Status, r management.Request) error {
 	c := s.Control
 	if c == nil || s.Cluster != r.Cluster || s.Instance != r.Target || s.Epoch != r.Expected.Epoch ||
 		c.Owner != r.Target || c.Epoch != s.Epoch || s.Final != nil ||
 		(s.Handover != nil && s.Handover.Phase != "ONLINE" && s.Handover.Phase != "CANCELLED") {
-		return errors.New("bridge upgrade requires the same current owner and epoch")
+		return errors.New("image upgrade requires the same current owner and epoch")
 	}
-	if control.BridgeMaintenance(*c, r) && s.Blocked && !s.Serving {
+	if control.ImageMaintenance(*c, r) && s.Blocked && !s.Serving {
 		return nil
 	}
 	// The +2 case can only finish a missing post-upgrade backup. The caller
@@ -33,17 +33,25 @@ func bridgeAuthority(s Status, r management.Request) error {
 		(c.Revision == r.Expected.Revision || c.Revision == r.Expected.Revision+2) {
 		return nil
 	}
-	return errors.New("bridge upgrade authority changed or service unavailable")
+	return errors.New("image upgrade authority changed or service unavailable")
 }
 
-func bridgeReference(p management.Parameters) string {
-	return management.BridgeRepository + "@" + p.ImageDigest
+func (e imageJob) reference(p management.Parameters) string {
+	return e.target.Repository + "@" + p.ImageDigest
 }
 
-// Resolve the versioned mirror tag again on the VPS, then use only the
+// Resolve the versioned registry tag again on the VPS, then use only the
 // approved digest. Docker image IDs are config hashes, not registry digests.
-func (e *Engine) pullBridge(ctx context.Context, p management.Parameters) (string, error) {
-	tag := management.BridgeRepository + ":" + p.Version + "-sha256-" + strings.TrimPrefix(p.ImageDigest, "sha256:")
+func (e imageJob) pullImage(ctx context.Context, p management.Parameters) (string, error) {
+	tag := e.target.Repository + ":" + p.Version
+	if e.target.Key == "bridge" {
+		tag += "-sha256-" + strings.TrimPrefix(p.ImageDigest, "sha256:")
+	} else {
+		if err := e.verifyTuwunelIndex(ctx, tag, p.ImageDigest); err != nil {
+			return "", err
+		}
+		tag = e.reference(p)
+	}
 	if _, err := e.docker(ctx, "pull", "--platform", "linux/amd64", tag); err != nil {
 		return "", err
 	}
@@ -54,13 +62,21 @@ func (e *Engine) pullBridge(ctx context.Context, p management.Parameters) (strin
 	var images []struct {
 		ID          string
 		RepoDigests []string
+		Config      struct {
+			Labels struct {
+				Version string `json:"org.opencontainers.image.version"`
+			}
+		}
 	}
 	if json.Unmarshal(raw, &images) != nil || len(images) != 1 || !management.ImageDigest(images[0].ID) ||
 		images[0].ID == p.CurrentImage {
 		return "", errors.New("目标镜像无效或已在使用")
 	}
+	if e.target.Key == "tuwunel" && tuwunelTag(images[0].Config.Labels.Version) != p.Version {
+		return "", errors.New("Tuwunel 镜像版本与确认的版本不符")
+	}
 	for _, ref := range images[0].RepoDigests {
-		if ref == bridgeReference(p) {
+		if ref == e.reference(p) {
 			image := Image{ref, images[0].ID}
 			return image.ID, e.checkImage(ctx, image, false)
 		}
@@ -71,17 +87,17 @@ func (e *Engine) pullBridge(ctx context.Context, p management.Parameters) (strin
 // Preserve the original Compose file (including comments, interpolations and
 // relative paths). Refuse an indirect or ambiguous image instead of flattening
 // environment values into a new Compose file.
-func (e *Engine) bridgeCompose(ctx context.Context, project, oldRef, newRef string) ([]byte, []byte, error) {
+func (e imageJob) imageCompose(ctx context.Context, project, oldRef, newRef string) ([]byte, []byte, error) {
 	source := filepath.Join(project, "docker-compose.yml")
 	original, err := local.ReadFile(source, 1<<20)
 	if err != nil {
 		return nil, nil, err
 	}
 	if bytes.Count(original, []byte(oldRef)) != 1 {
-		return nil, nil, errors.New("Compose 必须直接且仅一次引用当前桥镜像摘要")
+		return nil, nil, errors.New("Compose 必须直接且仅一次引用当前镜像摘要")
 	}
 	updated := bytes.Replace(original, []byte(oldRef), []byte(newRef), 1)
-	temp := filepath.Join(project, ".bridge-"+local.RandomID()+".yml")
+	temp := filepath.Join(project, "."+e.target.Key+"-"+local.RandomID()+".yml")
 	if err = local.Atomic(temp, updated, 0600); err != nil {
 		return nil, nil, err
 	}
@@ -96,15 +112,26 @@ func (e *Engine) bridgeCompose(ctx context.Context, project, oldRef, newRef stri
 			return nil, err
 		}
 		services, _ := doc["services"].(map[string]any)
-		svc, _ := services["telegram"].(map[string]any)
+		svc, _ := services[e.target.Service].(map[string]any)
 		volumes, _ := svc["volumes"].([]any)
-		if len(services) != 1 || svc["image"] != ref || svc["build"] != nil || svc["container_name"] != "telegram-bridge" ||
-			(svc["restart"] != nil && svc["restart"] != "no") || len(volumes) != 1 {
-			return nil, errors.New("unsupported Telegram Compose service or restart policy")
+		if len(services) != 1 || svc["image"] != ref || svc["build"] != nil || svc["container_name"] != e.target.Container ||
+			(svc["restart"] != nil && svc["restart"] != "no") {
+			return nil, errors.New("unsupported Compose service or restart policy")
 		}
-		mount, _ := volumes[0].(map[string]any)
-		if mount["type"] != "bind" || mount["source"] != filepath.Join(project, "data") || mount["target"] != "/data" {
-			return nil, errors.New("unexpected bridge data mount")
+		mounts := serviceMounts(e.target.Service)
+		seen := map[string]bool{}
+		for _, raw := range volumes {
+			mount, _ := raw.(map[string]any)
+			dest, _ := mount["target"].(string)
+			rel, ok := mounts[dest]
+			if !ok || seen[dest] || mount["type"] != "bind" || mount["source"] != filepath.Join(project, rel) ||
+				(dest == e.target.Mount && mount["read_only"] == true) {
+				return nil, errors.New("unexpected service data mount")
+			}
+			seen[dest] = true
+		}
+		if !seen[e.target.Mount] {
+			return nil, errors.New("service data mount missing")
 		}
 		delete(svc, "image")
 		return doc, nil
@@ -137,11 +164,11 @@ func (e *Engine) testBridge(ctx context.Context, project, ref string) error {
 
 // Called under the generation's backup lock. A previous interrupted upload
 // may complete first. Never count that as the requested new configuration.
-func (e *Engine) bridgeBackup(ctx context.Context, root string, expected Image) (string, error) {
-	producer := *e
+func (e imageJob) imageBackup(ctx context.Context, root string, expected Image, observe checkpointObserver) (string, error) {
+	producer := *e.Engine
 	producer.Progress = nil
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := producer.backup(ctx, root, "", false); err != nil {
+		if err := producer.backupWithCheckpoint(ctx, root, "", false, observe); err != nil {
 			return "", err
 		}
 		raw, err := local.ReadFile(filepath.Join(backupBase(root, ""), "last-success.json"), 1<<20)
@@ -158,19 +185,26 @@ func (e *Engine) bridgeBackup(ctx context.Context, root string, expected Image) 
 		if receipt.Resumed {
 			continue
 		}
+		if observe != nil {
+			// Pending cleanup would prevent a fresh post-upgrade backup.
+			var workspace backupWorkspace
+			if err = local.ReadJSON(filepath.Join(backupBase(root, ""), "workspace.json"), &workspace); err != nil || workspace.State != "CLEANED" {
+				return "", errors.New("升级前备份已发布，但临时数据尚未清理，请检查备份回收状态")
+			}
+		}
 		point, _, err := e.readPoint(ctx, "", "")
 		if err != nil {
 			return "", err
 		}
-		if point.Snapshot != receipt.Snapshot || point.Images["telegram"] != expected {
-			return "", errors.New("published backup does not match bridge image")
+		if point.Snapshot != receipt.Snapshot || point.Images[e.target.Service] != expected {
+			return "", errors.New("published backup does not match service image")
 		}
 		return point.Snapshot, nil
 	}
 	return "", errors.New("需要新的备份，不能用旧配置续传代替")
 }
 
-func (e *Engine) bridgeLock(ctx context.Context, path string) (func(), error) {
+func (e *Engine) imageLock(ctx context.Context, path string) (func(), error) {
 	var unlock func()
 	var lockErr error
 	err := e.wait(ctx, 15*time.Minute, func() error {
@@ -188,17 +222,26 @@ func (e *Engine) bridgeLock(ctx context.Context, path string) (func(), error) {
 	return unlock, lockErr
 }
 
-type bridgeJob struct {
+type imageJob struct {
 	*Engine
-	savePoint func(context.Context, string, Image) (string, error)
+	target    management.ImageTarget
+	savePoint func(context.Context, string, Image, checkpointObserver) (string, error)
 }
 
-func (e bridgeJob) run(ctx context.Context, r management.Request) (any, error) {
+func (e imageJob) run(ctx context.Context, r management.Request) (any, error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
-	e.progress("bridge-wait")
-	unlock, err := e.bridgeLock(ctx, filepath.Join(e.Host.Root, "agent/operation.lock"))
+	target, ok := management.ImageUpgrade(r.Action)
+	if !ok {
+		return nil, errors.New("unsupported image upgrade")
+	}
+	e.target = target
+	if e.savePoint == nil {
+		e.savePoint = e.imageBackup
+	}
+	e.progress(e.target.Key + "-wait")
+	unlock, err := e.imageLock(ctx, filepath.Join(e.Host.Root, "agent/operation.lock"))
 	if err != nil {
 		return nil, err
 	}
@@ -210,20 +253,20 @@ func (e bridgeJob) run(ctx context.Context, r management.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = bridgeAuthority(s, r); err != nil {
+	if err = imageAuthority(s, r); err != nil {
 		return nil, err
 	}
 	var cfg control.Config
 	if err = local.ReadJSON(e.controlConfig(), &cfg); err != nil {
 		return nil, err
 	}
-	project := filepath.Join(root, "deploy/telegram")
-	path := filepath.Join(cfg.StateDir, "bridge", r.ID+".json")
-	ref := bridgeReference(r.Parameters)
-	var plan control.BridgePlan
+	project := filepath.Join(root, "deploy", e.target.Service)
+	path := filepath.Join(cfg.StateDir, e.target.Key, r.ID+".json")
+	ref := e.reference(r.Parameters)
+	var plan control.ImagePlan
 	initial := s.Control.Revision == r.Expected.Revision
 	if initial {
-		current, err := e.inspect(ctx, "telegram-bridge")
+		current, err := e.inspect(ctx, e.target.Container)
 		if err != nil {
 			return nil, err
 		}
@@ -232,37 +275,61 @@ func (e bridgeJob) run(ctx context.Context, r management.Request) (any, error) {
 			return nil, err
 		}
 		if previous.ID != r.Parameters.CurrentImage || current.HostConfig.RestartPolicy.Name != "no" ||
-			current.mount("/data") != filepath.Join(project, "data") || !current.State.Running || current.State.Restarting {
-			return nil, errors.New("当前桥容器、挂载或重启策略已变化")
+			current.mount(e.target.Mount) != filepath.Join(project, "data") || !current.State.Running || current.State.Restarting {
+			return nil, errors.New("当前容器、挂载或重启策略已变化")
 		}
-		e.progress("bridge-pull")
-		target, err := e.pullBridge(ctx, r.Parameters)
+		if e.target.Key == "tuwunel" && !newerTuwunel(e.tuwunelVersion(ctx, current), r.Parameters.Version) {
+			return nil, errors.New("无法确认目标 Tuwunel 版本高于当前版本")
+		}
+		e.progress(e.target.Key + "-pull")
+		target, err := e.pullImage(ctx, r.Parameters)
 		if err != nil {
 			return nil, err
 		}
-		original, updated, err := e.bridgeCompose(ctx, project, previous.Ref, ref)
+		original, updated, err := e.imageCompose(ctx, project, previous.Ref, ref)
 		if err != nil {
 			return nil, err
 		}
-		e.progress("bridge-probe")
-		if err = e.testBridge(ctx, project, ref); err != nil {
-			return nil, fmt.Errorf("新版桥隔离试运行失败，未停机: %w", err)
+		if e.target.Key == "bridge" {
+			e.progress("bridge-probe")
+			if err = e.testBridge(ctx, project, ref); err != nil {
+				return nil, fmt.Errorf("新版桥隔离试运行失败，未停机: %w", err)
+			}
 		}
-		plan = control.BridgePlan{Request: r, OldRef: previous.Ref, ImageID: target, Original: local.Digest(original), Updated: local.Digest(updated)}
+		plan = control.ImagePlan{Request: r, OldRef: previous.Ref, ImageID: target, Original: local.Digest(original), Updated: local.Digest(updated)}
 	} else if err = local.ReadJSON(path, &plan); err != nil || !plan.Valid() || !sameJSON(plan.Request, r) {
 		return nil, errors.New("缺少原升级记录或任务不匹配")
 	}
-	e.progress("bridge-wait")
-	releaseBackup, err := e.bridgeLock(ctx, filepath.Join(backupBase(root, ""), "operation.lock"))
+	e.progress(e.target.Key + "-wait")
+	releaseBackup, err := e.imageLock(ctx, filepath.Join(backupBase(root, ""), "operation.lock"))
 	if err != nil {
 		return nil, err
 	}
 	defer releaseBackup()
 	if initial {
-		e.progress("bridge-backup-before")
-		plan.Snapshot, err = e.savePoint(ctx, root, Image{plan.OldRef, r.Parameters.CurrentImage})
+		e.progress(e.target.Key + "-backup-before")
+		previous := Image{plan.OldRef, r.Parameters.CurrentImage}
+		var observe checkpointObserver
+		var probeErr error
+		if e.target.Key == "tuwunel" {
+			probeErr = errors.New("没有与当前镜像匹配的新检查点")
+			observe = func(ctx context.Context, bundle string, meta Metadata) {
+				if meta.Images["tuwunel"] != previous {
+					return
+				}
+				e.progress("tuwunel-probe")
+				probeErr = e.testTuwunel(ctx, bundle, meta, ref)
+			}
+		}
+		plan.Snapshot, err = e.savePoint(ctx, root, previous, observe)
 		if err != nil {
 			return nil, fmt.Errorf("升级前备份失败，未停机: %w", err)
+		}
+		if probeErr != nil {
+			return map[string]string{"before_snapshot": plan.Snapshot}, fmt.Errorf("Tuwunel 隔离试运行失败，未停机: %w", probeErr)
+		}
+		if !plan.Valid() {
+			return nil, errors.New("invalid image upgrade plan")
 		}
 		if hash, er := local.FileHash(filepath.Join(project, "docker-compose.yml")); er != nil || hash != plan.Original {
 			return nil, errors.New("升级准备期间 Compose 已更改，请重新检查")
@@ -271,12 +338,12 @@ func (e bridgeJob) run(ctx context.Context, r management.Request) (any, error) {
 			return nil, err
 		}
 	}
-	return e.applyBridge(ctx, root, project, path, plan, initial)
+	return e.applyImage(ctx, root, project, path, plan, initial)
 }
 
 // From reservation through rebinding, cancellation must not strand the
 // instance between replacing its container and updating its admission guard.
-func (e bridgeJob) applyBridge(ctx context.Context, root, project, path string, p control.BridgePlan, initial bool) (any, error) {
+func (e imageJob) applyImage(ctx context.Context, root, project, path string, p control.ImagePlan, initial bool) (any, error) {
 	r := p.Request
 	result := map[string]string{"version": r.Parameters.Version, "before_snapshot": p.Snapshot, "image_id": p.ImageID}
 	if err := ctx.Err(); err != nil {
@@ -285,8 +352,8 @@ func (e bridgeJob) applyBridge(ctx context.Context, root, project, path string, 
 	critical, cancel := context.WithTimeout(context.WithoutCancel(ctx), 85*time.Minute)
 	defer cancel()
 	if initial {
-		e.progress("bridge-stop")
-		if err := e.action(critical, "bridge-begin", r.ID, r.Target, r.Expected.Epoch); err != nil {
+		e.progress(e.target.Key + "-stop")
+		if err := e.action(critical, e.target.Key+"-begin", r.ID, r.Target, r.Expected.Epoch); err != nil {
 			return result, err
 		}
 	}
@@ -295,64 +362,67 @@ func (e bridgeJob) applyBridge(ctx context.Context, root, project, path string, 
 		return result, err
 	}
 	if s.Control == nil {
-		return result, errors.New("bridge maintenance authority unavailable")
+		return result, errors.New("image maintenance authority unavailable")
 	}
-	if control.BridgeMaintenance(*s.Control, r) {
-		if err = e.replaceBridge(critical, project, path, p); err != nil {
-			return result, fmt.Errorf("桥升级停在维护阶段，请核对后重试原任务，升级前备份 %s: %w", p.Snapshot, err)
+	if control.ImageMaintenance(*s.Control, r) {
+		if err = e.replaceImage(critical, project, path, p); err != nil {
+			return result, fmt.Errorf("%s 升级停在维护阶段，请核对后重试原任务，升级前备份 %s: %w", e.target.Name, p.Snapshot, err)
 		}
 	} else if s.Control.Revision != r.Expected.Revision+2 || !p.Stopped {
-		return result, errors.New("未取得本次桥升级的维护权限")
+		return result, errors.New("未取得本次镜像升级的维护权限")
 	}
-	e.progress("bridge-health")
+	e.progress(e.target.Key + "-health")
 	if err = e.wait(critical, 3*time.Minute, func() error {
 		live, err := e.status(critical)
 		if err != nil {
 			return err
 		}
-		if err = bridgeAuthority(live, r); err != nil || live.Control.Revision != r.Expected.Revision+2 {
+		if err = imageAuthority(live, r); err != nil || live.Control.Revision != r.Expected.Revision+2 {
 			return errors.New("等待同一归属实例健康上线，如已人工停用请先核对状态")
 		}
 		return nil
 	}); err != nil {
 		return result, err
 	}
-	current, err := e.inspect(critical, "telegram-bridge")
+	current, err := e.inspect(critical, e.target.Container)
 	if err != nil {
 		return result, err
 	}
-	expected := Image{bridgeReference(r.Parameters), p.ImageID}
+	expected := Image{e.reference(r.Parameters), p.ImageID}
 	hash, err := local.FileHash(filepath.Join(project, "docker-compose.yml"))
 	if err != nil || hash != p.Updated || !current.State.Running || current.State.Restarting ||
-		current.Config.Image != expected.Ref || current.Image != expected.ID || current.mount("/data") != filepath.Join(project, "data") {
-		return result, errors.New("当前桥与本次升级记录不符，未发布新版配置")
+		current.Config.Image != expected.Ref || current.Image != expected.ID || current.mount(e.target.Mount) != filepath.Join(project, "data") {
+		return result, errors.New("当前容器与本次升级记录不符，未发布新版配置")
+	}
+	if e.target.Key == "tuwunel" && e.tuwunelVersion(critical, current) != r.Parameters.Version {
+		return result, errors.New("上线后的 Tuwunel 版本与目标不符")
 	}
 	if _, err = e.Health(critical); err != nil {
 		return result, err
 	}
-	e.progress("bridge-backup-after")
-	snapshot, err := e.savePoint(ctx, root, expected)
+	e.progress(e.target.Key + "-backup-after")
+	snapshot, err := e.savePoint(ctx, root, expected, nil)
 	if err != nil {
-		return result, fmt.Errorf("新版桥已启动，升级后备份失败。重试原任务只补备份: %w", err)
+		return result, fmt.Errorf("%s 新版已启动，升级后备份失败。重试原任务只补备份: %w", e.target.Name, err)
 	}
 	result["after_snapshot"] = snapshot
 	return result, nil
 }
 
-func (e *Engine) replaceBridge(ctx context.Context, project, path string, p control.BridgePlan) error {
+func (e imageJob) replaceImage(ctx context.Context, project, path string, p control.ImagePlan) error {
 	r := p.Request
-	ref := bridgeReference(r.Parameters)
+	ref := e.reference(r.Parameters)
 	check := func() error {
 		s, err := e.status(ctx)
 		if err != nil {
 			return err
 		}
-		if s.Control == nil || !control.BridgeMaintenance(*s.Control, r) || !s.Blocked || s.Serving || s.Epoch != r.Expected.Epoch || s.Instance != r.Target {
-			return errors.New("bridge maintenance no longer owns the stopped instance")
+		if s.Control == nil || !control.ImageMaintenance(*s.Control, r) || !s.Blocked || s.Serving || s.Epoch != r.Expected.Epoch || s.Instance != r.Target {
+			return errors.New("image maintenance no longer owns the stopped instance")
 		}
 		return nil
 	}
-	e.progress("bridge-stop")
+	e.progress(e.target.Key + "-stop")
 	if !p.Stopped {
 		// Each controller stop allows up to 35 minutes. Only a still-running
 		// writer is transient. Identity and exit failures require inspection.
@@ -367,8 +437,8 @@ func (e *Engine) replaceBridge(ctx context.Context, project, path string, p cont
 					failure = err
 					return nil
 				}
-				if name == "telegram-bridge" && (c.Image != r.Parameters.CurrentImage || c.Config.Image != p.OldRef || c.mount("/data") != filepath.Join(project, "data")) {
-					failure = errors.New("bridge container changed before shutdown")
+				if name == e.target.Container && (c.Image != r.Parameters.CurrentImage || c.Config.Image != p.OldRef || c.mount(e.target.Mount) != filepath.Join(project, "data")) {
+					failure = errors.New("service container changed before shutdown")
 					return nil
 				}
 				if c.State.Running {
@@ -394,7 +464,7 @@ func (e *Engine) replaceBridge(ctx context.Context, project, path string, p cont
 			return err
 		}
 	}
-	e.progress("bridge-recreate")
+	e.progress(e.target.Key + "-recreate")
 	if err := e.checkImage(ctx, Image{ref, p.ImageID}, true); err != nil {
 		return err
 	}
@@ -408,37 +478,37 @@ func (e *Engine) replaceBridge(ctx context.Context, project, path string, p cont
 	}
 	switch hash {
 	case p.Original:
-		_, next, err := e.bridgeCompose(ctx, project, p.OldRef, ref)
+		_, next, err := e.imageCompose(ctx, project, p.OldRef, ref)
 		if err != nil {
 			return err
 		}
 		if local.Digest(next) != p.Updated {
-			return errors.New("bridge configuration changed; refusing overwrite")
+			return errors.New("service configuration changed; refusing overwrite")
 		}
 		if err = local.Atomic(compose, next, 0600); err != nil {
 			return err
 		}
 	case p.Updated: // A retry may already have replaced Compose.
 	default:
-		return errors.New("bridge Compose file changed outside this upgrade")
+		return errors.New("service Compose file changed outside this upgrade")
 	}
-	if _, err = e.compose(ctx, project, "create", "--force-recreate", "--no-build", "--pull", "never", "telegram"); err != nil {
+	if _, err = e.compose(ctx, project, "create", "--force-recreate", "--no-build", "--pull", "never", e.target.Service); err != nil {
 		return err
 	}
-	candidate, err := e.inspect(ctx, "telegram-bridge")
+	candidate, err := e.inspect(ctx, e.target.Container)
 	if err != nil {
 		return err
 	}
 	if !candidate.cleanStop() || candidate.Image != p.ImageID || candidate.Config.Image != ref || candidate.HostConfig.RestartPolicy.Name != "no" ||
-		candidate.mount("/data") != filepath.Join(project, "data") {
-		return errors.New("new bridge container identity, mount or restart policy differs")
+		candidate.mount(e.target.Mount) != filepath.Join(project, "data") {
+		return errors.New("new service container identity, mount or restart policy differs")
 	}
 	for _, name := range []string{"delivery-confirmation.json", "health.json"} {
 		if err = os.Remove(filepath.Join(e.Host.Root, "agent", name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	e.progress("bridge-bind")
+	e.progress(e.target.Key + "-bind")
 	if err = check(); err != nil {
 		return err
 	}
@@ -454,5 +524,5 @@ func (e *Engine) replaceBridge(ctx context.Context, project, path string, p cont
 	}); err != nil {
 		return err
 	}
-	return e.action(ctx, "bridge-finish", r.ID, r.Target, r.Expected.Epoch)
+	return e.action(ctx, e.target.Key+"-finish", r.ID, r.Target, r.Expected.Epoch)
 }

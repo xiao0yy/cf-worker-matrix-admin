@@ -105,3 +105,37 @@ func TestStaleReportCannotOverwriteCompletionAndUnchangedReportsAreFree(t *testi
 		t.Fatal("stale task hid completion", err)
 	}
 }
+
+func TestTuwunelUpgradeContract(t *testing.T) {
+	r := request("one")
+	r.Action = "upgrade-tuwunel"
+	r.Expected.Owner = r.Target
+	r.Parameters = Parameters{Version: "v2.1.1", ImageDigest: "sha256:" + strings.Repeat("1", 64), CurrentImage: "sha256:" + strings.Repeat("2", 64)}
+	root := t.TempDir()
+	if err := Enqueue(root, r); err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []string{"tuwunel-stop", "tuwunel-recreate", "tuwunel-bind", "tuwunel-health", "tuwunel-probe"} {
+		if err := local.JSON(Path(root, r.ID), Task{Schema: 1, Request: r, State: "RUNNING", Stage: stage}); err != nil {
+			t.Fatal(err)
+		}
+		if (Cancel(root, r.ID) == nil) != (stage == "tuwunel-probe") {
+			t.Fatalf("wrong cancellation policy at %s", stage)
+		}
+	}
+	for _, change := range []func(*Request){
+		func(t *Request) { t.Expected.Owner = "other" },
+		func(t *Request) { t.Expected.Phase = "MAINTENANCE" },
+		func(t *Request) { t.Parameters.Version = "latest" },
+		func(t *Request) { t.Parameters.Version = "v2.1.1-rc1" },
+		func(t *Request) { t.Parameters.CurrentImage = "unknown" },
+		func(t *Request) { t.Parameters.ImageDigest = "other:tag" },
+		func(t *Request) { t.Parameters.Note = "command" },
+	} {
+		bad := r
+		change(&bad)
+		if bad.Validate() == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}
