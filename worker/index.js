@@ -224,7 +224,7 @@ export default {async fetch(request,env){
     if(request.method==='OPTIONS')return new Response(null,{status:204,headers:{'Cache-Control':'no-store'}});
     let result;
     if(request.method==='GET'&&url.pathname==='/api/status')result=await status(env);
-    else if(request.method==='GET'&&url.pathname==='/api/catalog')result=await catalog(env,{prefix,allObjects},Number(url.searchParams.get("offset")||0));
+    else if(request.method==='GET'&&url.pathname==='/api/catalog')result=await catalog(env,{prefix,allObjects},url.searchParams);
     else if(request.method==='GET'&&url.pathname==='/api/storage-plan')result=await storagePlan(env,prefix(env),url.searchParams);
     else if(request.method==='GET'&&url.pathname==='/api/bridge-releases')result=await bridgeReleases();
     else if(request.method==='GET'&&url.pathname==='/api/tuwunel-releases')result=await tuwunelReleases();

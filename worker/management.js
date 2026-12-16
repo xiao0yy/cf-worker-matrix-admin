@@ -271,75 +271,102 @@ export async function storagePlan(env, base, params) {
     fail("回收计划身份或内容不匹配", 502);
   return { id: taskID, plan_sha256: sha, delete_snapshots: plan.delete_snapshots, keep_snapshots: plan.keep_snapshots };
 }
-export async function catalog(env, helpers, offset = 0) {
-  if (!Number.isInteger(offset) || offset < 0 || offset > 100000)
-    fail("分页参数无效");
-  const { prefix, allObjects } = helpers,
-    base = prefix(env);
-  const keys = await allObjects(env.CONTROL, base + "recovery/v2/points/");
-  const retiredKeys = await allObjects(
-    env.CONTROL,
-    base + "recovery/v2/retired/",
-  );
-  const retired = new Set(
-    retiredKeys.map((x) => x.key.split("/").pop().slice(0, -5)),
-  );
-  // Most recent upload first, bounded reads. The API tells callers when older
-  // entries were omitted instead of presenting an incomplete list as complete.
-  const newest = keys
-    .filter((x) => !retired.has(x.key.split("/").pop().slice(0, -5)))
-    .sort((a, b) => new Date(b.uploaded) - new Date(a.uploaded));
-  const points = [];
-  for (const entry of newest.slice(offset, offset + 100)) {
-    const obj = await env.CONTROL.get(entry.key);
-    if (!obj) continue;
-    if (obj.size > 1024 * 1024) fail("恢复点对象过大", 502);
-    const text = await obj.text();
-    let p;
-    try {
-      p = JSON.parse(text);
-    } catch {
-      fail("恢复目录损坏", 502);
-    }
-    if (
-      p.protocol !== 2 ||
-      p.point_schema !== 2 ||
-      p.instance_control?.cluster_id !== env.CLUSTER_ID ||
-      !hash(p.snapshot_id) ||
-      entry.key !== base + "recovery/v2/points/" + p.snapshot_id + ".json"
-    )
-      fail("恢复点身份不匹配", 502);
-    points.push({
-      snapshot_id: p.snapshot_id,
-      point_sha256: await digest(text),
-      data_time: p.data_time,
-      consistency: p.consistency,
-      verification: p.verification,
-      database_startup_verified: p.database_startup_verified,
-      source_instance_id: p.instance_control.source_instance_id,
-      source_epoch: p.instance_control.source_epoch,
-      software: p.software,
-      media_included: false,
-    });
+async function readPoint(env, base, entry) {
+  const obj = await env.CONTROL.get(entry.key);
+  if (!obj) return null;
+  if (obj.size > 1024 * 1024) fail("恢复点对象过大", 502);
+  const text = await obj.text();
+  let p;
+  try {
+    p = JSON.parse(text);
+  } catch {
+    fail("恢复目录损坏", 502);
   }
-  points.sort((a, b) => new Date(b.data_time) - new Date(a.data_time));
-  const taskKeys = await allObjects(env.CONTROL, base + "tasks/");
-  taskKeys.sort((a, b) => new Date(b.uploaded) - new Date(a.uploaded));
-  const tasks = [];
-  for (const entry of taskKeys.slice(offset, offset + 100)) {
+  if (
+    p?.protocol !== 2 ||
+    p.point_schema !== 2 ||
+    p.instance_control?.cluster_id !== env.CLUSTER_ID ||
+    !hash(p.snapshot_id) ||
+    entry.key !== base + "recovery/v2/points/" + p.snapshot_id + ".json"
+  )
+    fail("恢复点身份不匹配", 502);
+  return {
+    snapshot_id: p.snapshot_id,
+    point_sha256: await digest(text),
+    data_time: p.data_time,
+    consistency: p.consistency,
+    verification: p.verification,
+    database_startup_verified: p.database_startup_verified,
+    source_instance_id: p.instance_control.source_instance_id,
+    source_epoch: p.instance_control.source_epoch,
+    software: p.software,
+    media_included: false,
+  };
+}
+
+async function catalogKeys(env, allObjects, base, scope) {
+  if (scope === "tasks") return allObjects(env.CONTROL, base + "tasks/");
+  const [points, markers] = await Promise.all([
+    allObjects(env.CONTROL, base + "recovery/v2/points/"),
+    allObjects(env.CONTROL, base + "recovery/v2/retired/"),
+  ]);
+  const filename = (entry) => entry.key.split("/").pop();
+  const retired = new Set(markers.map(filename));
+  return points.filter(entry => !retired.has(filename(entry)));
+}
+
+async function catalogPage(env, helpers, scope, offset, limit, known) {
+  const base = helpers.prefix(env);
+  const keys = await catalogKeys(env, helpers.allObjects, base, scope);
+  keys.sort((a, b) => new Date(b.uploaded) - new Date(a.uploaded) || a.key.localeCompare(b.key));
+  const entries = keys.slice(offset, offset + limit);
+  // Re-list on every refresh, including retirement markers. Only skip the
+  // object bodies when the entire visible page is identical to the last poll.
+  let revision;
+  if (!offset && known !== undefined && entries.every(e => e.etag)) {
+    revision = await digest(JSON.stringify([scope, keys.length,
+      entries.map(e => [e.key, e.etag, e.uploaded])]));
+    if (revision === known) return { unchanged: true, revision };
+  }
+  const read = async (entry) => {
+    if (scope === "points") return readPoint(env, base, entry);
     const task = await readTask(env.CONTROL, entry.key);
     if (task?.schema === 1 && task.request?.cluster_id === env.CLUSTER_ID)
-      tasks.push(taskSummary(task));
-  }
-  tasks.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
-  return {
-    points,
-    tasks,
-    points_truncated: newest.length > offset + 100,
-    tasks_truncated: taskKeys.length > offset + 100,
-    total_points: newest.length,
-    total_tasks: taskKeys.length,
+      return taskSummary(task);
+    return null;
   };
+  // Bound simultaneous R2 reads. Large legacy retention plans can reach
+  // 8 MiB apiece and need more space when decoded into JS arrays.
+  const rows = [];
+  for (let start = 0; start < entries.length; start += 4) {
+    const batch = entries.slice(start, start + 4);
+    if (batch.some(entry => entry.size > 1024 * 1024)) {
+      for (const entry of batch) rows.push(await read(entry));
+    } else {
+      rows.push(...await Promise.all(batch.map(read)));
+    }
+  }
+  const time = scope === "points" ? "data_time" : "updated_at";
+  return {
+    [scope]: rows.filter(Boolean).sort((a,b) => new Date(b[time]) - new Date(a[time])),
+    [scope + "_truncated"]: keys.length > offset + limit,
+    ["total_" + scope]: keys.length,
+    ...(revision && { revision }),
+  };
+}
+
+export async function catalog(env, helpers, params = new URLSearchParams()) {
+  const offset = Number(params.get("offset") ?? 0), limit = Number(params.get("limit") ?? 100);
+  const scope = params.get("scope");
+  if (!Number.isInteger(offset) || offset < 0 || offset > 100000 ||
+      !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+      (scope !== null && scope !== "points" && scope !== "tasks"))
+    fail("分页参数无效");
+  if (scope) return catalogPage(env, helpers, scope, offset, limit, params.get("known"));
+  // Older admin pages expect both collections and advance by 100 per request.
+  const points = await catalogPage(env, helpers, "points", offset, limit);
+  const tasks = await catalogPage(env, helpers, "tasks", offset, limit);
+  return {...points, ...tasks};
 }
 async function digest(text) {
   return [

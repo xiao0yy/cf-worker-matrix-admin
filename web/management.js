@@ -1,15 +1,19 @@
 "use strict";
 window.Management = (() => {
-  let catalog = { points: [], tasks: [] },
-    catalogAt = 0,
-    loading = null,
-    loadError = "",
-    releases = [],
+  const pageSize = 20;
+  function directory(scope, buttons) {
+    return {
+      scope, buttons, rows: [], more: false, offset: 0, revision: "",
+      checkedAt: 0, request: null, error: "", retryAt: 0, failures: 0,
+    };
+  }
+  const points = directory("points", ["catalog-refresh", "catalog-more", "takeover-more"]);
+  const tasks = directory("tasks", ["tasks-refresh", "tasks-more", "storage-refresh", "storage-more"]);
+  let releases = [],
     releasesCheckedAt = "",
     releaseError = "",
     releaseLoading = false,
     tab = "backups",
-    page = 0,
     takeoverContext = null;
   const imagePanels = [
     {key:"bridge", name:"Telegram Bridge", service:"telegram-bridge", upstream:"mautrix/telegram"},
@@ -257,8 +261,9 @@ window.Management = (() => {
     delete command.source_epoch;
     command.parameters = parameters;
     await send(command);
-    catalogAt = 0;
-    await load(true);
+    // Navigate to the receipt immediately. A history read must never delay it.
+    tasks.checkedAt = tasks.retryAt = tasks.offset = 0;
+    tasks.revision = "";
     if (!["force-takeover", "upgrade-runtime"].includes(action)) selectTab("tasks");
   }
   function description(action) {
@@ -298,19 +303,21 @@ window.Management = (() => {
     if (tab === "updates") {
       loadReleases();
       for (const panel of imagePanels) loadImages(panel);
+    } else {
+      load();
     }
   }
   function openTasks(id) {
     $("target").value = id;
-    navigate("tools");
     selectTab("tasks");
+    navigate("tools");
     renderTools();
     $("tab-tasks").focus();
   }
   function preflightObservation(i) {
-    const available = !loadError && Date.now() - catalogAt < 45000;
+    const available = !tasks.error && Date.now() - tasks.checkedAt < 45000;
     const byId = new Map(
-      (available ? catalog.tasks : [])
+      (available ? tasks.rows : [])
         .filter(
           (t) => t.request?.target === i.id && t.request.action === "preflight",
         )
@@ -331,7 +338,7 @@ window.Management = (() => {
     return {
       task,
       stage: stages[task?.stage] || task?.stage || "等待实例报告",
-      unavailable: !!loadError,
+      unavailable: !!tasks.error,
     };
   }
   function mergePage(previous, next, key) {
@@ -344,41 +351,57 @@ window.Management = (() => {
     }
     return [...entries.values()];
   }
-  async function load(force = false, append = false) {
-    if (loading) return loading;
-    if (
-      !snapshot ||
-      ($("takeover-dialog").open && !append) ||
-      (!force &&
-        (($("page-tools").hidden && $("page-switch").hidden) ||
-          (page > 0 && !$("page-tools").hidden && tab === "backups") ||
-          Date.now() - catalogAt < 30000))
-    )
-      return;
-    const next = append ? page + 1 : 0;
-    const controls = ["catalog-refresh", "catalog-more", "tasks-more", "takeover-more"];
-    for (const id of controls) $(id).disabled = true;
-    loading = api("/api/catalog?offset=" + next * 100)
+  function tabDirectory() {
+    if (tab === "updates") return null;
+    return tab === "backups" ? points : tasks;
+  }
+  function load(force = false, append = false, list = !$("page-switch").hidden ? tasks : tabDirectory()) {
+    if (!list || !snapshot || loginExpired) return;
+    if (list.request) return list.request;
+    if (list === points && $("takeover-dialog").open && !append) return;
+    if (!force && (
+      ($("page-tools").hidden && $("page-switch").hidden) ||
+      (list.offset && $("page-switch").hidden) ||
+      Date.now() < list.retryAt || Date.now() - list.checkedAt < 30000
+    )) return;
+
+    const {scope} = list;
+    const offset = append ? list.offset + pageSize : 0;
+    const known = !force && !list.offset && list.revision;
+    const path = "/api/catalog?offset=" + offset + "&scope=" + scope + "&limit=" + pageSize +
+      (known ? "&known=" + known : "");
+    for (const id of list.buttons) $(id).disabled = true;
+    list.request = api(path)
       .then((result) => {
-        catalog = append
-          ? {
-              ...result,
-              points: mergePage(catalog.points, result.points, (p) => p.snapshot_id),
-              tasks: mergePage(catalog.tasks, result.tasks, (t) => t.request?.target + "/" + t.request?.id),
-            }
-          : result;
-        page = next;
-        if (!append) catalogAt = Date.now();
-        loadError = "";
+        if (result?.unchanged) {
+          if (!known || known !== result.revision) throw new Error("目录校验失败，请刷新。");
+        } else {
+          if (!Array.isArray(result?.[scope])) throw new Error("目录响应不完整，请刷新。");
+          const key = list === points ? p => p.snapshot_id : t => t.request?.target + "/" + t.request?.id;
+          list.rows = append ? mergePage(list.rows, result[scope], key) : result[scope];
+          list.offset = offset;
+          list.more = !!result[scope + "_truncated"];
+          list.revision = !append && /^[a-f0-9]{64}$/.test(result.revision) ? result.revision : "";
+        }
+        if (!append) list.checkedAt = Date.now();
+        list.error = "";
+        list.failures = list.retryAt = 0;
       })
-      .catch((e) => { loadError = e.message; })
+      .catch((e) => {
+        const reason = e.name === "TimeoutError" || e.name === "AbortError" ? "请求超时" : e.message;
+        list.error = (list === points ? "读取恢复点失败，" : "读取任务记录失败，") + reason +
+          (list.rows.length ? "。已保留上次结果。" : "");
+        list.failures++;
+        list.retryAt = Date.now() + Math.min(300000, 60000 * 2 ** (list.failures - 1));
+      })
       .finally(() => {
-        loading = null;
-        for (const id of controls) $(id).disabled = false;
-        render();
-        renderSwitch();
+        list.request = null;
+        for (const id of list.buttons) $(id).disabled = false;
+        if (tabDirectory() === list) render();
+        if (list === tasks) renderSwitch();
       });
-    return loading;
+    if (tabDirectory() === list) render();
+    return list.request;
   }
   async function loadReleases(force = false) {
     // Keep the server's original check time. Reading an old R2 result must
@@ -419,8 +442,8 @@ window.Management = (() => {
         ? "任务在实例上独立执行，结果保存在控制存储。"
         : "此实例尚未支持远程维护，先由 Agent 升级运行程序；新版本不会自动安装。",
     );
-    text("management-error", loadError);
-    $("tasks-more").hidden = !catalog.tasks_truncated;
+    text("management-error", tabDirectory()?.error || "");
+    $("tasks-more").hidden = $("storage-more").hidden = !tasks.more;
     for (const b of document.querySelectorAll("[data-maint-action]")) {
       const why = blocker(i, b.dataset.maintAction);
       b.disabled = !!why;
@@ -441,7 +464,7 @@ window.Management = (() => {
     if (tab === "updates") renderVersions();
   }
   function renderPoints(i) {
-    const rows = catalog.points.map((p) => {
+    const rows = points.rows.map((p) => {
       const row = node("div", "maintenance-row"),
         copy = node("div", "maintenance-copy");
       copy.append(
@@ -470,18 +493,17 @@ window.Management = (() => {
             node(
               "p",
               "empty-state",
-              loading
-                ? "正在读取恢复点…"
-                : "尚无可用恢复点。先在在线实例完成一次备份。",
+              points.request ? "正在读取恢复点…" :
+                points.error ? "请点击「刷新恢复点」重试。" :
+                "尚无可用恢复点。先在在线实例完成一次备份。",
             ),
           ],
     );
     text(
       "catalog-coverage",
-      `已显示 ${catalog.points.length} 个恢复点；归档淘汰的恢复点不可用于接管。`,
+      `已显示 ${points.rows.length} 个恢复点；归档淘汰的恢复点不可用于接管。`,
     );
-    $("catalog-more").hidden =
-      !catalog.points_truncated && !catalog.tasks_truncated;
+    $("catalog-more").hidden = !points.more;
   }
   function renderTasks(i) {
     const scheduled = i?.agent?.scheduled_backup;
@@ -491,8 +513,8 @@ window.Management = (() => {
         ? `定时备份：${states[scheduled.state] || scheduled.state} · ${time(scheduled.updated_at)}${scheduled.error ? " · " + scheduled.error : ""}`
         : "定时备份尚未报告任务状态。",
     );
-    const tasks = catalog.tasks.filter((t) => t.request?.target === i?.id),
-      byId = new Map(tasks.map((t) => [t.request.id, t]));
+    const history = tasks.rows.filter((t) => t.request?.target === i?.id),
+      byId = new Map(history.map((t) => [t.request.id, t]));
     for (const active of i?.agent?.active_tasks || []) {
       const prior = byId.get(active.id);
       byId.set(active.id, {
@@ -575,7 +597,10 @@ window.Management = (() => {
       $("task-history"),
       rows.length
         ? rows
-        : [node("p", "empty-state", "这台实例还没有维护任务。")],
+        : [node("p", "empty-state", tasks.request ? "正在读取任务记录…" :
+          tasks.error ? "请点击「刷新任务」重试。" :
+          tasks.more ? "当前记录中没有这台实例的任务，可查看更早的任务。" :
+          "这台实例还没有维护任务。")],
     );
   }
   function serviceImage(panel,i) {
@@ -759,7 +784,7 @@ window.Management = (() => {
   }
   function renderPlans(i) {
     renderBackupCleanup(i);
-    const rows = catalog.tasks
+    const rows = tasks.rows
       .filter(
         (t) =>
           t.request?.target === i?.id &&
@@ -839,21 +864,21 @@ window.Management = (() => {
   function renderTakeoverPoints() {
     const select = $("takeover-point");
     select.replaceChildren(
-      ...catalog.points.map((p) => {
+      ...points.rows.map((p) => {
         const o = node("option", "", time(p.data_time) + " · " + p.snapshot_id.slice(0, 12));
         o.value = p.snapshot_id;
         return o;
       }),
     );
-    $("takeover-more").hidden = !catalog.points_truncated;
+    $("takeover-more").hidden = !points.more;
   }
   async function openTakeover() {
-    if (loading) await loading;
-    if (!catalogAt || loadError || (!page && Date.now() - catalogAt >= 30000))
-      await load(true);
-    if ($("takeover-dialog").open) return;
-    if (loadError) {
-      notice(loadError, true);
+    if (points.request) await points.request;
+    else if (!points.checkedAt || points.error || (!points.offset && Date.now() - points.checkedAt >= 30000))
+      await load(true, false, points);
+    if ($("takeover-dialog").open || loginExpired) return;
+    if (points.error) {
+      notice(points.error, true);
       return;
     }
     takeoverContext = expectedState();
@@ -879,13 +904,13 @@ window.Management = (() => {
     text(
       "takeover-error",
       candidates.length
-        ? catalog.points.length
+        ? points.rows.length
           ? ""
           : "没有可用恢复点，无法接管。"
         : "没有支持强制接管且报告有效的备用实例。请先升级并启动新实例轮询。",
     );
     $("takeover-submit").disabled =
-      !candidates.length || !catalog.points.length;
+      !candidates.length || !points.rows.length;
     renderIsolation();
     pointNote();
     $("takeover-dialog").showModal();
@@ -916,7 +941,7 @@ window.Management = (() => {
     );
   }
   function pointNote() {
-    const p = catalog.points.find(
+    const p = points.rows.find(
       (p) => p.snapshot_id === $("takeover-point").value,
     );
     text(
@@ -929,7 +954,7 @@ window.Management = (() => {
   $("takeover-form").onsubmit = async (event) => {
     event.preventDefault();
     const target = $("takeover-target").value,
-      p = catalog.points.find(
+      p = points.rows.find(
         (p) => p.snapshot_id === $("takeover-point").value,
       ),
       checks = [...$("takeover-isolated").querySelectorAll("input")];
@@ -1025,14 +1050,16 @@ window.Management = (() => {
       note: "both-directions-received",
     });
   $("release-refresh").onclick = () => loadReleases(true);
-  $("catalog-refresh").onclick = () => load(true);
-  $("catalog-more").onclick = $("tasks-more").onclick = () => load(true, true);
+  $("catalog-refresh").onclick = () => load(true, false, points);
+  $("catalog-more").onclick = () => load(true, true, points);
+  $("tasks-refresh").onclick = $("storage-refresh").onclick = () => load(true, false, tasks);
+  $("tasks-more").onclick = $("storage-more").onclick = () => load(true, true, tasks);
   $("takeover-more").onclick = async () => {
-    if (loading) return;
-    await load(true, true);
+    if (points.request) return;
+    await load(true, true, points);
     if (!$("takeover-dialog").open) return;
-    text("takeover-page-error", loadError);
-    if (loadError) return;
+    text("takeover-page-error", points.error);
+    if (points.error) return;
     const selected = $("takeover-point").value;
     renderTakeoverPoints();
     if (selected) $("takeover-point").value = selected;

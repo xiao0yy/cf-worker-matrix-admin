@@ -798,7 +798,7 @@ test("switch cards distinguish missing, expired, changed-epoch and invalid prefl
     assert.equal(card.querySelector("input").disabled, true);
     assert.match(card.textContent, /执行切换预检/);
     assert.match(c.document.getElementById("switch-blocker").textContent, /暂无可切换的目标/);
-    assert.deepEqual(calls, ["/api/catalog?offset=0"], "viewing blockers is read-only");
+    assert.deepEqual(calls, ["/api/catalog?offset=0&scope=tasks&limit=20"], "switching only reads task history");
   }
 });
 
@@ -968,15 +968,18 @@ test("takeover retains loaded recovery points and commits each successful page o
   }));
   let fail = true;
   const c = browser(async (path) => {
-    const offset = Number(path.split("=")[1]);
+    const params = new URL(path, "https://admin.example").searchParams;
+    assert.equal(params.get("scope"), "points");
+    const offset = Number(params.get("offset")), limit = Number(params.get("limit"));
+    assert.equal(limit, 20);
     offsets.push(offset);
     if (offset === 200 && fail) {
       fail = false;
       return Response.json({ error: "稍后重试" }, { status: 503 });
     }
     return Response.json({
-      points: points.slice(offset, offset + 100),
-      tasks: [], points_truncated: offset + 100 < points.length,
+      points: points.slice(offset, offset + limit),
+      points_truncated: offset + limit < points.length,
     });
   });
   for (const i of data.instances) {
@@ -989,6 +992,7 @@ test("takeover retains loaded recovery points and commits each successful page o
   const get = (id) => c.document.getElementById(id);
   await c.window.Management.load(true);
   await Promise.all([get("catalog-more").onclick(), get("catalog-more").onclick()]);
+  for (let i = 2; i < 10; i++) await get("catalog-more").onclick();
   await c.window.Management.openTakeover();
   const select = get("takeover-point"), more = get("takeover-more");
   assert.equal(select.children.length, 200);
@@ -998,11 +1002,11 @@ test("takeover retains loaded recovery points and commits each successful page o
   assert.equal(select.value, points[175].snapshot_id);
   await more.onclick();
   await c.window.Management.load(true);
-  await more.onclick();
+  for (let i = 11; i <= 15; i++) await more.onclick();
   assert.equal(select.children.length, 301);
   assert.equal(select.value, points[175].snapshot_id);
   assert.equal(more.hidden, true);
-  assert.deepEqual(offsets, [0, 100, 200, 200, 300]);
+  assert.deepEqual(offsets, [0,20,40,60,80,100,120,140,160,180,200,200,220,240,260,280,300]);
   get("takeover-note").value = "已切断旧机网络";
   get("takeover-confirm").value = "强制接管";
   get("takeover-loss").checked = get("takeover-route").checked = true;
@@ -1034,8 +1038,8 @@ test("large plan review survives refresh and offers apply only for a matching li
   });
   setSnapshot(c, state);
   vm.runInContext(readFileSync(new URL("../web/management.js", import.meta.url), "utf8"), c);
-  await c.window.Management.load(true);
   c.window.Management.selectTab("storage");
+  await c.window.Management.load(true);
   const get = (id) => c.document.getElementById(id);
   const open = () => get("cleanup-plans").querySelector("button").onclick();
   await open();
@@ -1472,4 +1476,98 @@ test("Tuwunel drops stale approval, blocks a failed refresh and displays mainten
   assert.equal(get("tuwunel-upgrade").disabled,true);
   assert.equal(get("tuwunel-tasks").hidden,false);
   assert.match(get("tuwunel-guide").textContent,/重建 Tuwunel 容器/);
+});
+
+test("version checks do not poll history, even if the initial recovery request times out", async () => {
+  const data = fixture(), calls = [];
+  let timeout;
+  const c = browser(async path => {
+    calls.push(path);
+    if (path.startsWith("/api/catalog"))
+      return new Promise((resolve, reject) => { timeout = () => reject(new DOMException("timed out", "TimeoutError")); });
+    if (path === "/api/status") return Response.json(data);
+    return Response.json({releases:[]});
+  });
+  setSnapshot(c, data);
+  vm.runInContext(readFileSync(new URL("../web/management.js", import.meta.url), "utf8"), c);
+  const get = id => c.document.getElementById(id);
+  evaluate(c, 'navigate("tools")');
+  const pending = c.window.Management.load();
+  c.window.Management.selectTab("updates");
+  timeout();
+  await pending;
+  assert.equal(get("management-error").textContent, "");
+  evaluate(c, "const now = Date.now(); Date.now = () => now + 360000;");
+  await evaluate(c, "refresh()");
+  assert.equal(get("management-error").textContent, "");
+  assert.deepEqual(calls.filter(p=>p.startsWith("/api/catalog")), ["/api/catalog?offset=0&scope=points&limit=20"]);
+  assert.ok(calls.includes("/api/tuwunel-releases"));
+  assert.ok(calls.includes("/api/status"));
+  assert.equal(get("catalog-refresh").disabled,false);
+});
+
+test("catalog backoff preserves rows, manual refresh bypasses it and unchanged pages reuse the prior result", async () => {
+  const revision="c".repeat(64), calls=[], data=fixture();
+  const c = browser(async path => {
+    calls.push(path);
+    if(calls.length===2) return Response.json({unchanged:true,revision});
+    if(calls.length===3) throw new DOMException("timeout","TimeoutError");
+    return Response.json({points:[{snapshot_id:(calls.length===1?"a":"b").repeat(64),point_sha256:"d".repeat(64)}],revision});
+  });
+  setSnapshot(c,data);
+  vm.runInContext(readFileSync(new URL("../web/management.js", import.meta.url), "utf8"), c);
+  const get = id => c.document.getElementById(id);
+  evaluate(c, 'navigate("tools"); const startTime=Date.now()');
+  await c.window.Management.load();
+  assert.match(get("recovery-history").textContent,/a{64}/);
+  for(const delta of [31000,62000,77000,92000]){
+    evaluate(c, "Date.now=()=>startTime+"+delta);
+    await c.window.Management.load();
+  }
+  assert.equal(calls.length,3);
+  assert.ok(calls[1].endsWith("&known="+revision));
+  assert.match(get("recovery-history").textContent,/a{64}/);
+  assert.match(get("management-error").textContent,/超时.*保留/);
+  await get("catalog-refresh").onclick();
+  assert.equal(calls.length,4);
+  assert.doesNotMatch(calls.at(-1),/known/);
+  assert.equal(get("management-error").textContent,"");
+  assert.match(get("recovery-history").textContent,/b{64}/);
+});
+
+test("slow recovery points never block task history and the two tabs page independently",async()=>{
+  const data=fixture(),calls=[];
+  let finishPoints;
+  const task = id=>({request:{id,target:"node-a",action:"backup-now"},state:"SUCCEEDED",
+    stage:"queued",updated_at:data.at,result:{id}});
+  const c=browser(async path=>{
+    const params=new URL(path,"https://admin.example").searchParams;
+    const scope=params.get("scope"), start=Number(params.get("offset"));
+    calls.push([scope,start]);
+    if(scope==="points" && !start)
+      return new Promise(resolve=>{finishPoints=()=>resolve(Response.json({points:[],points_truncated:true}));});
+    if(scope==="points")return Response.json({points:[],points_truncated:false});
+    return Response.json({tasks:[task("job-"+start)],tasks_truncated:!start});
+  });
+  setSnapshot(c,data);
+  vm.runInContext(readFileSync(new URL("../web/management.js", import.meta.url), "utf8"), c);
+  const get=id=>c.document.getElementById(id);
+  evaluate(c,'navigate("tools")');
+  const pending=c.window.Management.load();
+  c.window.Management.selectTab("tasks");
+  await c.window.Management.load();
+  assert.match(get("task-history").textContent,/job-0/);
+  assert.equal(get("catalog-refresh").disabled,true);
+  assert.equal(get("tasks-more").disabled,false);
+  await Promise.all([get("tasks-more").onclick(),get("tasks-more").onclick()]);
+  finishPoints();
+  await pending;
+  assert.match(get("task-history").textContent,/job-20/);
+  c.window.Management.selectTab("backups");
+  assert.equal(get("catalog-more").hidden,false);
+  await get("catalog-more").onclick();
+  assert.equal(get("catalog-more").hidden,true);
+  c.window.Management.selectTab("tasks");
+  assert.match(get("task-history").textContent,/job-20/);
+  assert.deepEqual(calls,[["points",0],["tasks",0],["tasks",20],["points",20]]);
 });

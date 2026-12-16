@@ -6,6 +6,7 @@
     <meta name="referrer" content="no-referrer" />
     <meta name="color-scheme" content="light" />
     <title>Matrix · 集群管理</title>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
     <link
       rel="preload"
       href="fonts/matrix-admin-display.woff2"
@@ -745,6 +746,7 @@
               >
                 继续切换推进
               </button>
+              <button id="tasks-refresh" class="button-quiet">刷新任务</button>
             </div>
             <p class="muted">
               取消会停止后续步骤并保留数据；不会自动撤销已经完成的写入。页面关闭后，任务仍由实例执行。
@@ -792,6 +794,7 @@
               >
                 生成旧机本地数据清理计划
               </button>
+              <button id="storage-refresh" class="button-quiet">刷新计划</button>
             </div>
             <p class="small muted">
               本地清理需要旧机在线。机器已销毁？
@@ -804,6 +807,7 @@
               校验仓库并结束维护
             </button>
             <div id="cleanup-plans" class="maintenance-list"></div>
+            <button id="storage-more" class="button-quiet" hidden>查找更早的计划</button>
             <h3>备份临时文件</h3>
             <p class="small muted">成功后自动删除；普通备份失败保留 24 小时供重试。交接临时文件在交接结束后回收。</p>
             <div id="backup-cleanup" class="maintenance-list" aria-live="polite"></div>

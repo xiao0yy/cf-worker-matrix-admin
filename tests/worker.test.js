@@ -740,3 +740,103 @@ test('storage recovery cannot close a service image upgrade',async()=>{
     }
   }
 });
+
+test('catalog reads only the requested page with bounded concurrency and skips unchanged bodies', async () => {
+  const {env,CONTROL}=await fixture();
+  const points=root+'recovery/v2/points/', tasks=root+'tasks/', retired=root+'recovery/v2/retired/';
+  const snapshot=i=>String(i).padStart(64,'0');
+  const task=(n,state)=>({schema:1,request:{id:'job'+n,cluster_id:'test',target:'B',action:'backup-now'},
+    state,updated_at:new Date(1700000000000+n*1000).toISOString()});
+  for(let i=0;i<42;i++){
+    const id=snapshot(i), tag=new Date(1700000000000+i*1000);
+    await CONTROL.set(points+id+'.json',{protocol:2,point_schema:2,snapshot_id:id,data_time:tag,
+      instance_control:{cluster_id:'test',source_instance_id:'B',source_epoch:1},configuration:{secret:'PRIVATE'}});
+    await CONTROL.set(tasks+'B/job'+i+'.json',task(i,'RUNNING'));
+    CONTROL.objects.get(points+id+'.json').uploaded=tag;
+    CONTROL.objects.get(tasks+'B/job'+i+'.json').uploaded=tag;
+  }
+  CONTROL.writes=[];
+  let pending=0, peak=0;
+  const lists=[], reads=[], get=CONTROL.get.bind(CONTROL), list=CONTROL.list.bind(CONTROL);
+  CONTROL.list=async args=>{
+    lists.push(args.prefix);
+    const page=await list(args);
+    return {...page,objects:page.objects.map(({key})=>{
+      const {uploaded,etag}=CONTROL.objects.get(key);
+      return {key,uploaded,etag};
+    })};
+  };
+  CONTROL.get=async key=>{
+    reads.push(key);
+    peak=Math.max(++pending,peak);
+    await new Promise(resolve=>setImmediate(resolve));
+    pending--;
+    return get(key);
+  };
+  const read=async query=>{
+    reads.length=lists.length=peak=0;
+    const res=await worker.fetch(request(env,'/api/catalog?limit=20&'+query),env);
+    assert.equal(res.status,200);
+    const data=await res.json();
+    assert.doesNotMatch(JSON.stringify(data),/PRIVATE/);
+    return data;
+  };
+  const first=await read('scope=points');
+  assert.deepEqual(lists,[points,retired]);
+  assert.equal(peak,4);
+  assert.equal(reads.length,20);
+  assert.ok(reads.every(k=>k.startsWith(points)));
+  assert.equal(first.total_points,42);
+  assert.equal(first.tasks,undefined);
+  assert.equal(first.points.length,20);
+  assert.equal(first.points[0].snapshot_id,snapshot(41));
+  assert.match(first.revision,/^[0-9a-f]{64}$/);
+  assert.deepEqual(await read('scope=points&known='+first.revision),{revision:first.revision,unchanged:true});
+  assert.equal(reads.length,0);
+  assert.deepEqual(lists,[points,retired]);
+  await CONTROL.set(retired+snapshot(41)+'.json',{});
+  CONTROL.writes=[];
+  const changed=await read('scope=points&known='+first.revision);
+  assert.equal(changed.total_points,41);
+  assert.equal(changed.points[0].snapshot_id,snapshot(40));
+  assert.notEqual(changed.revision,first.revision);
+  const last=await read('scope=points&offset=40');
+  assert.equal(reads.length,1);
+  assert.equal(last.points[0].snapshot_id,snapshot(0));
+  assert.equal(last.points_truncated,false);
+  const jobs=await read('scope=tasks');
+  assert.deepEqual(lists,[tasks]);
+  assert.equal(peak,4);
+  assert.equal(reads.length,20);
+  assert.equal(jobs.tasks.length,20);
+  assert.equal(jobs.points,undefined);
+  assert.deepEqual(await read('scope=tasks&known='+jobs.revision),{revision:jobs.revision,unchanged:true});
+  assert.equal(reads.length,0);
+  const updated=task(41,'SUCCEEDED');
+  await CONTROL.set(tasks+'B/job41.json',updated);
+  CONTROL.objects.get(tasks+'B/job41.json').uploaded=new Date(updated.updated_at);
+  CONTROL.writes=[];
+  const fresh=await read('scope=tasks&known='+jobs.revision);
+  assert.equal(fresh.tasks[0].state,'SUCCEEDED');
+  assert.notEqual(fresh.revision,jobs.revision);
+  assert.deepEqual(CONTROL.writes,[]);
+  const combined=await read('offset=0');
+  assert.equal(combined.points.length,20);
+  assert.equal(combined.tasks.length,20);
+  assert.equal(peak,4);
+});
+
+test('catalog validates scope and page size before listing, and a corrupt point does not block tasks',async()=>{
+  const {env,CONTROL}=await fixture();
+  const read=query=>worker.fetch(request(env,'/api/catalog?'+query),env);
+  let lists=0;
+  const list=CONTROL.list.bind(CONTROL);
+  CONTROL.list=async args=>{lists++;return list(args);};
+  for(const query of ['scope=other','limit=101','limit=0','limit=2.2','offset=NaN','offset=100001'])
+    assert.equal((await read(query)).status,400);
+  assert.equal(lists,0);
+  await CONTROL.set(root+'recovery/v2/points/bad.json',{protocol:2});
+  assert.equal((await read('scope=points')).status,502);
+  assert.equal((await read('scope=tasks')).status,200);
+  assert.equal((await read('offset=0')).status,502);
+});
